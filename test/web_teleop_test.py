@@ -42,11 +42,11 @@ namespace["MODES"] = ast.literal_eval(next(item.value for item in tree.body
     if isinstance(item, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "MODES"
                                            for target in item.targets)))
 namespace.update({"Path": Path, "os": os, "shutil": shutil, "signal": signal,
-                  "subprocess": subprocess, "threading": threading, "tempfile": tempfile})
+                  "subprocess": subprocess, "threading": threading, "tempfile": tempfile, "String": object})
 camera_class = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "Camera")
 exec(compile(ast.Module(body=[camera_class], type_ignores=[]), str(source), "exec"), namespace)
 Camera = namespace["Camera"]
-for name in ("handler", "set_mode", "controller_ready"):
+for name in ("handler", "set_mode", "controller_ready", "update_lights"):
     method = next(item for item in web_node.body if isinstance(item, ast.FunctionDef) and item.name == name)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
 
@@ -127,6 +127,44 @@ class ControllerReadyTests(unittest.TestCase):
             real_node.destroy_node()
             if context.ok():
                 ros_runtime.shutdown(context=context)
+
+
+class StatusUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.lights = {"control_source": "web", "white_light_enabled": True, "sbus_slot": 0}
+        self.node = SimpleNamespace(
+            _lock=threading.Lock(), _lights=self.lights.copy(), shared_control=True,
+            _status_received_at=1.0, _navigation_enabled=True, _ai_agent_enabled=False,
+            _velocity=(0.1, 0.0, 0.0), _velocity_at=2.0,
+        )
+        self.status = {"control_source": "sbus", "navigation_enabled": False, "ai_agent_enabled": True}
+
+    def test_invalid_status_preserves_last_valid_state(self):
+        for payload in (
+            "{", "null", "[]", '"go2"', "{}", '{"control_source": "sbus"}',
+            json.dumps({**self.status, "control_source": "unknown"}),
+            json.dumps({**self.status, "navigation_enabled": "false"}),
+            json.dumps({**self.status, "sbus_slot": True}),
+        ):
+            with self.subTest(payload=payload):
+                namespace["update_lights"](self.node, SimpleNamespace(data=payload))
+                self.assertEqual(self.node._status_received_at, 1.0)
+                self.assertEqual(self.node._lights, self.lights)
+                self.assertTrue(self.node._navigation_enabled)
+                self.assertFalse(self.node._ai_agent_enabled)
+                self.assertEqual(self.node._velocity, (0.1, 0.0, 0.0))
+                self.assertEqual(self.node._velocity_at, 2.0)
+
+    def test_valid_status_updates_control_and_clears_stale_joystick_input(self):
+        message = SimpleNamespace(data=json.dumps({**self.status, "sbus_slot": 2}))
+        with patch.object(time, "monotonic", return_value=3.0):
+            namespace["update_lights"](self.node, message)
+        self.assertEqual(self.node._status_received_at, 3.0)
+        self.assertEqual(self.node._lights, {**self.lights, "control_source": "sbus", "sbus_slot": 2})
+        self.assertFalse(self.node._navigation_enabled)
+        self.assertTrue(self.node._ai_agent_enabled)
+        self.assertEqual(self.node._velocity, (0.0, 0.0, 0.0))
+        self.assertEqual(self.node._velocity_at, 0.0)
 
 
 class CameraTests(unittest.TestCase):
