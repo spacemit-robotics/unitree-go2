@@ -498,16 +498,24 @@ class Go2WebNode(Node):
             state = json.loads(message.data)
         except (ValueError, TypeError):
             return
+        if not isinstance(state, dict) or state.get("control_source") not in ("terminal", "sbus", "web"):
+            return
+        navigation = state.get("navigation_enabled")
+        ai_agent = state.get("ai_agent_enabled")
+        if not isinstance(navigation, bool) or not isinstance(ai_agent, bool):
+            return
         with self._lock:
-            self._status_received_at = time.monotonic()
+            if any(type(state.get(key, value)) is not type(value) for key, value in self._lights.items()):
+                return
             previous_control = self._lights["control_source"]
             for key in self._lights:
                 if key in state:
                     self._lights[key] = state[key]
             if self.shared_control and previous_control != self._lights["control_source"]:
                 self._velocity, self._velocity_at = (0.0, 0.0, 0.0), 0.0
-            self._navigation_enabled = bool(state.get("navigation_enabled", False))
-            self._ai_agent_enabled = bool(state.get("ai_agent_enabled", False))
+            self._navigation_enabled = navigation
+            self._ai_agent_enabled = ai_agent
+            self._status_received_at = time.monotonic()
 
     def toggle_light(self) -> dict[str, Any]:
         if not self.light_client.service_is_ready():
