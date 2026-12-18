@@ -434,7 +434,11 @@ bash application/ros2/unitree-go2/scripts/start-go2.sh
 
 程序默认使用当前 Wi-Fi。手机或 PC 连接同一网络，打开[控制网页](http://go2-sdk.local:8082/)，
 在右上角选择机器狗，也可使用 `http://板端IP:8082/` 访问。
-Android 手机可[下载并安装 Go2 App](https://archive.spacemit.com/ros2/prebuilt/unitree-go2/go2-web.apk)。
+
+Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2/prebuilt/unitree-go2/go2-web.apk)。
+
+**Android 手机开热点**时，按 5.4 节将板子连接到手机热点。以 Wi-Fi 模式启动 Go2，再在开热点的手机上打开 App。App 会监听 UDP 端口 38082，自动发现并验证板端服务。若未发现机器狗，点“设置地址”，输入板子在手机热点中的 IPv4 地址，再点“连接”。默认端口为 `8082`。
+
 网页中的“打开摄像头”按钮用于预览。
 未连接 SBUS 或接收串口暂不可用时，遥控器节点保持等待并自动重试，网页控制可继续使用。
 
@@ -466,7 +470,7 @@ systemd-run --unit=go2-ap --collect \
 ```
 
 热点名称由本机配置的 `robot.ap_ssid` 决定，参考配置为 `Go2`，默认密码为 `go2control`。
-连接后打开[热点控制网页](http://10.0.91.250:8082/)。
+**板子开热点**时，将手机连接到该热点，再打开[热点控制网页](http://10.0.91.250:8082/)。iPhone 可在 Safari 中直接打开此地址。选中当前直连的机器狗后，如果 WebRTC 控制通道无法建立，网页会清空摇杆输入，改用 HTTP 发送控制指令。摄像头预览仍需 WebRTC。
 
 停止临时热点程序时，PC 连接热点后通过 `ssh root@10.0.91.250` 登录板子，
 再执行 `systemctl stop go2-ap.service`。程序会尝试恢复原来的 Wi-Fi。

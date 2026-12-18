@@ -8,6 +8,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import runpy
@@ -46,6 +47,12 @@ namespace.update({"Path": Path, "os": os, "shutil": shutil, "signal": signal,
 camera_class = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == "Camera")
 exec(compile(ast.Module(body=[camera_class], type_ignores=[]), str(source), "exec"), namespace)
 Camera = namespace["Camera"]
+namespace["math"] = math
+for item in tree.body:
+    if isinstance(item, ast.Assign) and any(getattr(t, "id", "") == "AXIS_LIMITS" for t in item.targets):
+        namespace["AXIS_LIMITS"] = ast.literal_eval(item.value)
+    if isinstance(item, ast.FunctionDef) and item.name in ("finite", "parse_axes"):
+        exec(compile(ast.Module(body=[item], type_ignores=[]), str(source), "exec"), namespace)
 for name in ("handler", "set_mode", "controller_ready", "update_lights"):
     method = next(item for item in web_node.body if isinstance(item, ast.FunctionDef) and item.name == name)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
@@ -545,6 +552,24 @@ class WebHttpTests(unittest.TestCase):
         self.camera.status.return_value = {"enabled": False, "message": "未识别到 USB 摄像头"}
         self.assertEqual(self.request("camera/toggle", {"enabled": True}),
                          (503, {"error": "未识别到 USB 摄像头"}))
+
+    def test_http_joystick_checks_identity_and_respects_receiver(self):
+        self.node.shared_control = True
+        self.node._lock = threading.Lock()
+        self.node._lights = {"control_source": "web"}
+        self.node.set_velocity = Mock()
+        command = {"axes": [.5, -.1, .2]}
+        self.assertEqual(self.request("command", command, {"X-Go2-Robot": "another"})[0], 409)
+        self.node.set_velocity.assert_not_called()
+        status, ack = self.request("command", command, {"X-Go2-Robot": "robot-b"})
+        self.assertEqual(status, 200)
+        self.assertEqual((ack["application"], ack["robot"], ack["control_source"], ack["accepted"]),
+                         ("unitree-go2-sdk", "robot-b", "web", True))
+        self.node.set_velocity.assert_called_once_with((.5, -.1, .2))
+        self.node._lights["control_source"] = "sbus"
+        status, ack = self.request("command", command)
+        self.assertEqual((status, ack["accepted"], ack["control_source"]), (200, False, "sbus"))
+        self.node.set_velocity.assert_called_with((0., 0., 0.))
 
     def test_removed_mode_is_rejected_without_calling_controller(self):
         self.node.mode_client = Mock()

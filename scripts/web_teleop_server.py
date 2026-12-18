@@ -788,18 +788,18 @@ class Go2WebNode(Node):
                     if path == "/api/command":
                         axes = parse_axes(payload)
                         with node._lock:
-                            rc_control = node.shared_control and node._lights["control_source"] == "sbus"
-                        if rc_control:
+                            source = node._lights["control_source"] if node.shared_control else "web"
+                        ack = {"application": APPLICATION_ID, "robot": node.robot, "control_source": source}
+                        if source == "sbus":
                             node.set_velocity((0.0, 0.0, 0.0))
-                            self.send_json(200, {"accepted": False, "axes": [0., 0., 0.],
+                            self.send_json(200, {**ack, "accepted": False, "axes": [0., 0., 0.],
                                 "message": "遥控器控制中；切到4号位或关闭遥控器后使用网页"})
                             return
                         result = {"accepted": True, "message": "velocity updated"}
                         if payload.get("mode") is not None:
                             result = node.set_mode(str(payload["mode"]))
                         node.set_velocity(axes)
-                        result["axes"] = list(axes)
-                        self.send_json(200, result)
+                        self.send_json(200, {**result, **ack, "axes": list(axes)})
                         return
                     if path == "/api/light/toggle":
                         result = node.toggle_light()
