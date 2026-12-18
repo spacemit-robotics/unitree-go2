@@ -20,7 +20,7 @@ constexpr Joints kStandKp{60, 80, 80, 60, 80, 80, 60, 80, 80, 60, 80, 80};
 constexpr Joints kStandKd{5, 4, 4, 5, 4, 4, 5, 4, 4, 5, 4, 4};
 
 enum class Mode { kPassive, kCrouch, kStand, kWave, kTerrain,
-    kRollover, kForwardJump, kSit, kWalk, kDance };
+    kRollover, kForwardJump, kSit, kWalk, kDance, kSuperMimicRough };
 const char* mode_name(Mode);
 Mode parse_mode(const std::string&);
 bool mode_uses_policy(Mode);
@@ -129,6 +129,7 @@ class Controller final {
     TimePoint ramped_velocity_at_{};
     std::optional<TimePoint> imu_stale_since_;
     Joints initial_{}, target_{};
+    Joints dance_from_{};
     std::size_t target_variant_ = 0;
     Action previous_{};
     Action previous_previous_{};
@@ -154,6 +155,8 @@ class Controller final {
     // Mode-specific observation histories and entry/exit gates.
     std::array<float, 225> cts_history_{};
     bool cts_history_initialized_{false};
+    std::array<float, 235> supermimic_history_{};
+    bool supermimic_history_initialized_{false};
     std::string inference_fault_, reason_;
 };
 } // namespace go2

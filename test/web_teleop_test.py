@@ -571,6 +571,25 @@ class WebHttpTests(unittest.TestCase):
         self.assertEqual((status, ack["accepted"], ack["control_source"]), (200, False, "sbus"))
         self.node.set_velocity.assert_called_with((0., 0., 0.))
 
+    def test_supermimic_uses_rough_policy_and_restores_web_input(self):
+        self.node._lock = threading.Lock()
+        self.node.shared_control = False
+        self.node._navigation_enabled = True
+        self.node._ai_agent_enabled = True
+        self.node.mode_client = Mock()
+        self.node.set_mode = lambda mode: namespace["set_mode"](self.node, mode)
+        future = self.node.mode_client.call_async.return_value
+        future.result.return_value = SimpleNamespace(accepted=True, message="ok")
+        future.add_done_callback.side_effect = lambda done: done(future)
+        with patch.dict(namespace, {"SetMode": SimpleNamespace(Request=SimpleNamespace)}):
+            for mode in ("navigation", "ai_agent", "supermimic_rough"):
+                with self.subTest(mode=mode):
+                    self.assertEqual(self.request("mode", {"mode": mode}),
+                                     (200, {"accepted": True, "message": "ok"}))
+                    self.assertEqual(self.node.mode_client.call_async.call_args.args[0].mode, mode)
+                    self.assertEqual(self.node._navigation_enabled, mode == "navigation")
+                    self.assertEqual(self.node._ai_agent_enabled, mode == "ai_agent")
+
     def test_removed_mode_is_rejected_without_calling_controller(self):
         self.node.mode_client = Mock()
         self.node.set_mode = lambda mode: namespace["set_mode"](self.node, mode)

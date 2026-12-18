@@ -56,6 +56,7 @@ struct JointCommand {
     // Smallcore evaluates PD and the training torque-speed envelope locally.
     bool local_pd{false};
     float effort_limit{0.0F}, velocity_limit{0.0F};
+    bool match_rpmsg_scan{false};
 };
 
 struct RotorCommand {
@@ -109,7 +110,14 @@ struct JointTransmission {
     bool protective_active{false};
 };
 
+struct RpmsgTiming {
+    bool scan_paced{false};
+    std::uint64_t replies{0}, repeated_scans{0};
+    double total_ms{0}, max_ms{0};
+};
+
 struct LegTimingStats {
+    RpmsgTiming rpmsg{};
     std::uint64_t completed_sweeps{0};
     std::uint64_t period_samples{0};
     std::uint64_t transaction_failures{0};

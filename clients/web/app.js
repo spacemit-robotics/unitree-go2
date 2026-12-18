@@ -10,6 +10,7 @@
   const conservativeLimits = [0.35, 0.25, 0.50];
   const modeLimits = {
     walk: [1.00, 0.40, 1.00],
+    supermimic_rough: [0.75, 0.35, 1.00],
     // CTS comprehensive-terrain physical envelope: half of the trained
     // translation range, full trained yaw range.
     terrain: [1.00, 0.50, 2.00],
