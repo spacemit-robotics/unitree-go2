@@ -25,6 +25,8 @@
   let cameraRevision = 0;
   let controlSource = "web";
   let selectedRobot = null;
+  let localRobot = null;
+  let httpSession = null;
   let robotOnline = false;
   let robotGeneration = 0;
   let switchingRobot = false;
@@ -86,12 +88,12 @@
   }
 
   function streamAlive() {
-    return channel?.readyState === "open" && performance.now() - lastAckAt < 1200;
+    return (httpSession !== null || channel?.readyState === "open") && performance.now() - lastAckAt < 1200;
   }
 
   function disconnectControl() {
     const previous = peer;
-    peer = channel = null;
+    peer = channel = httpSession = null;
     connecting = false;
     lastAckAt = 0;
     lastAckSequence = -1;
@@ -107,19 +109,83 @@
     nextConnectAt = performance.now() + 500;
   }
 
+  function controlAck(connected, source) {
+    lastAckAt = performance.now();
+    robotOnline = connected;
+    if (!robotOnline || source !== controlSource) {
+      axes.fill(0);
+      heldKeys.clear();
+      pendingMode = null;
+      showAxes();
+    }
+    controlSource = source;
+    setConnection(robotOnline);
+    updateControls();
+  }
+
+  function rtcFailed() {
+    disconnectControl();
+    // A phone may reach the local page without a usable WebRTC route.
+    // Never send joystick requests through another robot's HTTP proxy.
+    if (applicationVerified && selectedRobot === localRobot && !switchingRobot && !document.hidden) {
+      httpSession = { busy: false, flush: false };
+      sendCommand();
+    }
+  }
+
+  async function sendHttpAxes(session, force) {
+    // Keep only the current position. A release during a request gets the next slot immediately.
+    if (session.busy) {
+      if (force) session.flush = true;
+      return;
+    }
+    session.busy = true;
+    const target = selectedRobot;
+    try {
+      const { ok, payload } = await request(api("command", target), {
+        method: "POST", headers: { "Content-Type": "application/json", "X-Go2-Robot": target },
+        body: JSON.stringify({ axes: [...axes] }),
+      }, 250);
+      if (session !== httpSession || switchingRobot) return;
+      if (!ok || payload.robot !== target || payload.application !== applicationId ||
+          typeof payload.accepted !== "boolean" || !["web", "terminal", "sbus"].includes(payload.control_source)) {
+        throw new Error("控制响应无效");
+      }
+      controlAck(payload.accepted || payload.control_source === "sbus", payload.control_source);
+    } catch (_) {
+      if (session === httpSession) disconnectControl();
+    } finally {
+      session.busy = false;
+      if (session === httpSession && session.flush) {
+        session.flush = false;
+        sendCommand();
+      }
+    }
+  }
+
   async function connectControl() {
+    if (httpSession) {
+      if (!streamAlive()) disconnectControl();
+      return;
+    }
     if (!applicationVerified || !selectedRobot || switchingRobot || connecting || document.hidden || performance.now() < nextConnectAt) return;
     if (peer) {
       if (streamAlive() || (channel?.readyState !== "open" && performance.now() - lastAckAt < 5000)) return;
-      disconnectControl();
+      rtcFailed();
       return;
     }
     connecting = true;
     const generation = robotGeneration;
     const target = selectedRobot;
-    const current = new RTCPeerConnection({ iceServers: [] });
-    peer = current;
-    const data = current.createDataChannel("go2-velocity", { ordered: false, maxPacketLifeTime: 100 });
+    let current, data;
+    try {
+      current = new RTCPeerConnection({ iceServers: [] });
+      peer = current;
+      data = current.createDataChannel("go2-velocity", { ordered: false, maxPacketLifeTime: 100 });
+    } catch (_) {
+      rtcFailed();
+      return;
+    }
     channel = data;
     data.onopen = () => {
       if (peer !== current) return;
@@ -132,22 +198,11 @@
       try { packet = JSON.parse(event.data); } catch (_) { return; }
       if (!Number.isInteger(packet.seq) || packet.seq <= lastAckSequence || packet.seq > commandSequence) return;
       lastAckSequence = packet.seq;
-      lastAckAt = performance.now();
-      robotOnline = Boolean(packet.connected);
-      const source = packet.control_source || "web";
-      if (!robotOnline || source !== controlSource) {
-        axes.fill(0);
-        heldKeys.clear();
-        pendingMode = null;
-        showAxes();
-      }
-      controlSource = source;
-      setConnection(robotOnline);
-      updateControls();
+      controlAck(Boolean(packet.connected), packet.control_source || "web");
     };
-    data.onclose = data.onerror = () => { if (peer === current) disconnectControl(); };
+    data.onclose = data.onerror = () => { if (peer === current) rtcFailed(); };
     current.onconnectionstatechange = () => {
-      if (peer === current && ["failed", "closed"].includes(current.connectionState)) disconnectControl();
+      if (peer === current && ["failed", "closed"].includes(current.connectionState)) rtcFailed();
     };
     try {
       await current.setLocalDescription(await current.createOffer());
@@ -173,7 +228,7 @@
       await current.setRemoteDescription(result.payload);
       lastAckAt = performance.now();
     } catch (_) {
-      if (peer === current) disconnectControl();
+      if (peer === current) rtcFailed();
     } finally {
       if (peer === current) connecting = false;
     }
@@ -225,6 +280,7 @@
       if (!response.ok) throw new Error("设备列表读取失败");
       const payload = response.payload;
       robots = payload.robots;
+      localRobot = payload.local_robot;
       if (!selectedRobot) {
         selectedRobot = payload.local_robot;
         robotGeneration++;
@@ -348,21 +404,25 @@
   }
 
   function sendCommand(force = false) {
-    if (!selectedRobot || switchingRobot || channel?.readyState !== "open") return;
+    if (!applicationVerified || !selectedRobot || switchingRobot || (!httpSession && channel?.readyState !== "open")) return;
     if (controlSource === "sbus") {
       axes.fill(0);
       pendingMode = null;
     }
     if (document.hidden || !robotOnline) axes.fill(0);
-    if (channel.bufferedAmount > 4096) {
-      disconnectControl();
-      return;
-    }
-    try {
-      channel.send(JSON.stringify({ axes: [...axes], seq: ++commandSequence }));
-    } catch (_) {
-      disconnectControl();
-      return;
+    if (httpSession) {
+      sendHttpAxes(httpSession, force);
+    } else {
+      if (channel.bufferedAmount > 4096) {
+        disconnectControl();
+        return;
+      }
+      try {
+        channel.send(JSON.stringify({ axes: [...axes], seq: ++commandSequence }));
+      } catch (_) {
+        rtcFailed();
+        return;
+      }
     }
     if (pendingMode && !sending) {
       const mode = pendingMode;
