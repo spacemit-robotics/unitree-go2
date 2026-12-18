@@ -482,7 +482,7 @@ PolicyAdapter::PolicyAdapter(const std::string& path, const std::string& directo
                     if (!std::isfinite(limit) || limit <= 0)
                         throw std::invalid_argument("invalid policy effort limits");
             }
-            if (mode == Mode::kWave || mode == Mode::kSit) {
+            if (mode == Mode::kWave || mode == Mode::kSit || mode == Mode::kDance) {
                 spec.velocity_limit = node["velocity_limit"].as<float>();
                 if (!std::isfinite(spec.velocity_limit) || spec.velocity_limit <= 0)
                     throw std::invalid_argument("invalid policy velocity limit");
@@ -499,12 +499,14 @@ PolicyAdapter::PolicyAdapter(const std::string& path, const std::string& directo
                 if (spec.lower[i] > spec.upper[i]) throw std::invalid_argument("invalid joint limits");
             if (cfg.obs_segments.size() != 1) throw std::invalid_argument("Go2 expects one observation segment");
             const auto& segment = cfg.obs_segments.front();
-            const bool history = mode == Mode::kTerrain;
+            const bool history = mode == Mode::kTerrain || mode == Mode::kSuperMimicRough;
             if (history && (segment.length != 5 || segment.mode != "flat_history" ||
                     segment.order != "oldest_first" || !segment.include_current))
                 throw std::invalid_argument(name + ": history layout does not match controller reset semantics");
             std::unordered_map<std::string, int> custom_dimensions;
-            if (mode == Mode::kWave || mode == Mode::kSit)
+            if (mode == Mode::kSuperMimicRough)
+                custom_dimensions = {{"gait_phase_sin_cos", 2}};
+            else if (mode == Mode::kWave || mode == Mode::kSit)
                 custom_dimensions = {{"reference_delta", 12}, {"reference_phase", 2}};
             else if (mode == Mode::kForwardJump || mode == Mode::kDance)
                 custom_dimensions = {
@@ -516,7 +518,8 @@ PolicyAdapter::PolicyAdapter(const std::string& path, const std::string& directo
             const auto dimensions = ObservationTermDimensions(cfg);
             const int frame_dim = std::accumulate(dimensions.begin(), dimensions.end(), 0);
             const int expected = (mode == Mode::kWave || mode == Mode::kSit) ? 56
-                : (mode == Mode::kForwardJump || mode == Mode::kDance) ? 69 : mode == Mode::kRollover ? 43 : 45;
+                : (mode == Mode::kForwardJump || mode == Mode::kDance) ? 69
+                : mode == Mode::kSuperMimicRough ? 47 : mode == Mode::kRollover ? 43 : 45;
             if (frame_dim != expected) throw std::invalid_argument(name + ": unexpected observation frame dimension");
             if (!history && !segment.mode.empty()) throw std::invalid_argument(name + ": unexpected history segment");
             const std::set<std::string> builtins{"ang_vel", "gravity", "command", "dof_pos", "dof_vel", "last_action"};
@@ -553,6 +556,8 @@ rl_policy::PolicyExecutor& PolicyAdapter::executor(Mode mode) const {
         throw std::invalid_argument("Go2 policy must output 12 actions");
     if ((mode == Mode::kForwardJump || mode == Mode::kDance) && model->ObsDim() != 69)
         throw std::invalid_argument("Go2 motion tracking requires 69 observation values");
+    if (mode == Mode::kSuperMimicRough && model->ObsDim() != 235)
+        throw std::invalid_argument("SuperMimic requires five 47-value frames");
     if (mode == Mode::kRollover && model->ObsDim() != 43)
         throw std::invalid_argument("Go2 rollover requires 43 observation values");
     auto& result = *model;
@@ -917,6 +922,14 @@ std::vector<float> PolicyAdapter::build_observation(const RobotState& state, Vel
             {{"recovery_phase", {std::min(float(policy_frame) / kPhaseFrames, 1.F)}}});
     }
     const auto observed_command = command_for_mode(command, mode);
+    if (mode == Mode::kSuperMimicRough) {
+        constexpr std::uint64_t kPeriodFrames = 30U;  // 0.6 s at 50 Hz.
+        const float phase = kTwoPi * static_cast<float>(policy_frame % kPeriodFrames) / kPeriodFrames;
+        const bool moving = std::hypot(observed_command.vx, observed_command.vy) +
+            std::abs(observed_command.yaw) > .1F;
+        return observation_frame(mode, state, observed_command, previous, spec_for(mode),
+            {{"gait_phase_sin_cos", {moving ? std::sin(phase) : 0.F, moving ? std::cos(phase) : 0.F}}});
+    }
     if (mode == Mode::kWalk || mode == Mode::kTerrain)
         return observation_frame(mode, state, observed_command, previous, spec_for(mode));
     if (mode == Mode::kWave) {

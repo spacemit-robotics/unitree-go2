@@ -355,6 +355,55 @@ void check_invalid_config(const YAML::Node &original, const fs::path &models, co
     }
 }
 
+void supermimic_check(const std::string& models) {
+    const auto mode = go2::parse_mode("supermimic_rough");
+    assert(mode == Mode::kSuperMimicRough && std::string(go2::mode_name(mode)) == "supermimic_rough");
+    go2::Policy policy(models, GO2_TEST_POLICY_CONFIG, test_adapter_ptr());
+    assert(policy.has_model(mode));
+    auto config = test_controller_config();
+    config.smallcore_pd = true;
+    go2::Controller controller(config);
+    assert(controller.set_mode(mode, fresh(1), at(1)).accepted);
+    assert(controller.status().mode == Mode::kStand);
+    controller.tick(fresh(1.5), at(1.5));
+    controller.tick(fresh(2.01), at(2.01));
+    auto state = fresh(2.02);
+    state.imu.angular_velocity[0] = 1.F;
+    const auto first = controller.prepare_policy(state, at(2.02));
+    assert(first && first->mode == mode && first->observation.size() == 235U);
+    for (unsigned frame = 0; frame < 5; ++frame) {
+        near(first->observation[frame * 47], 1.F);
+        near(first->observation[frame * 47 + 45], 0.F);
+        near(first->observation[frame * 47 + 46], 0.F);
+    }
+    // Python ONNX Runtime, five upright stand frames with roll rate 1 rad/s.
+    const go2::Action expected{-.463300F, -.445338F, .553653F, .204414F, -.368105F, .570506F,
+        .023603F, .056831F, .548115F, .203730F, -.143234F, .902545F};
+    const auto action = policy.infer(mode, first->observation);
+    for (std::size_t i = 0; i < action.size(); ++i)
+        near(action[i], expected[i], .001F);
+    controller.complete_policy(*first, action, at(2.02));
+    const auto commands = controller.tick(state, at(2.02));
+    near(commands[3].position_rad, .1F + .25F * action[0]);
+    near(commands[5].position_rad, -1.8F + .5F * action[2]);
+    near(commands[5].kp, 40.F);
+    near(commands[5].kd, 2.F);
+    state = fresh(2.04);
+    state.imu.angular_velocity[0] = 2.F;
+    const auto next = controller.prepare_policy(state, at(2.04));
+    assert(next && next->policy_frame == 1 && next->observation.size() == 235U);
+    near(next->observation[3 * 47], 1.F);
+    near(next->observation[4 * 47], 2.F);
+    near(next->observation[3 * 47 + 30], 0.F);
+    near(next->observation[4 * 47 + 30], action[0]);
+    const auto moving = test_adapter().build_observation(state, {2.F, -2.F, 3.F}, {}, mode, 0.F, {}, 15);
+    near(moving.at(42), .75F);
+    near(moving.at(43), -.35F);
+    near(moving.at(44), 1.F);
+    near(moving.at(45), 0.F);
+    near(moving.at(46), -1.F);
+}
+
 void dance_policy_check(const std::string &models) {
     using go2::Mode;
     go2::Policy policy(models);
@@ -438,6 +487,8 @@ int main(int argc, char **argv) {
         for (const float value : policy.infer(go2::Mode::kRollover, frame))
             assert(std::isfinite(value));
     }
+    if (fs::is_regular_file(models / "go2_supermimic_rough.onnx"))
+        supermimic_check(models.string());
     if (fs::is_regular_file(models / "go2_dance.onnx"))
         dance_policy_check(models.string());
     std::cout << "PASS: model contracts, mappings, ONNX episodes, YAML overrides and invalid inputs\n";

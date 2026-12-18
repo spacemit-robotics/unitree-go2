@@ -11,6 +11,8 @@
 
 namespace go2 {
 namespace {
+// Spread each 50 Hz target change across part of the policy interval, leaving time to settle.
+constexpr double kDanceRampSeconds = .012;
 enum class HistoryOrder { kOldestFirst, kNewestFirst };
 
 template <std::size_t Frames, std::size_t Size>
@@ -195,6 +197,10 @@ Joints rollover_target(const Joints &initial, const Joints &pose_a, double elaps
     return result;
 }
 
+bool walking_mode(Mode mode) {
+    return mode == Mode::kWalk || mode == Mode::kTerrain || mode == Mode::kSuperMimicRough;
+}
+
 bool requires_fixstand(Mode mode) {
     switch (mode) {
     case Mode::kWalk:
@@ -203,6 +209,7 @@ bool requires_fixstand(Mode mode) {
     case Mode::kDance:
     case Mode::kSit:
     case Mode::kTerrain:
+    case Mode::kSuperMimicRough:
         return true;
     default:
         return false;
@@ -238,6 +245,8 @@ const char *mode_name(Mode mode) {
         return "wave";
     case Mode::kTerrain:
         return "terrain";
+    case Mode::kSuperMimicRough:
+        return "supermimic_rough";
     case Mode::kForwardJump:
         return "forward_jump";
     case Mode::kDance:
@@ -262,6 +271,8 @@ Mode parse_mode(const std::string &value) {
         return Mode::kWave;
     if (value == "terrain")
         return Mode::kTerrain;
+    if (value == "supermimic_rough" || value == "navigation" || value == "ai_agent")
+        return Mode::kSuperMimicRough;
     if (value == "forward_jump")
         return Mode::kForwardJump;
     if (value == "dance")
@@ -270,8 +281,6 @@ Mode parse_mode(const std::string &value) {
         return Mode::kSit;
     if (value == "rollover")
         return Mode::kRollover;
-    if (value == "navigation" || value == "ai_agent")
-        return Mode::kWalk;
     throw std::invalid_argument("unknown mode");
 }
 
@@ -428,6 +437,7 @@ bool Controller::imu_fresh(const ImuSample &imu, TimePoint now) const {
     return std::isfinite(norm) && norm > 1e-6F;
 }
 void Controller::invalidate_policy() {
+    supermimic_history_initialized_ = false;
     ++generation_;
     target_valid_ = false;
     target_variant_ = 0;
@@ -803,6 +813,8 @@ std::optional<Commands> Controller::check_motor_state(const RobotState &s, TimeP
         }
         if (!stale_hold_) {
             invalidate_policy();
+            if (mode_ == Mode::kSuperMimicRough)
+                mode_ = Mode::kStand;
             stale_hold_ = reseed_ = true;
             velocity_ = {};
             velocity_at_ = {};
@@ -905,8 +917,7 @@ std::optional<Commands> Controller::check_policy_health(const RobotState &s, Tim
 }
 
 void Controller::check_walking_tilt(const RobotState &s, TimePoint now) {
-    const bool walking = mode_ == Mode::kWalk || mode_ == Mode::kTerrain;
-    if (config_.walking_tilt_protection && !protective_ && walking && imu_fresh(s.imu, now) &&
+    if (config_.walking_tilt_protection && !protective_ && walking_mode(mode_) && imu_fresh(s.imu, now) &&
         tilt_exceeds(s.imu, rollover_rad(40.F), rollover_rad(60.F))) {
         crouch(s, now, "walking tilt exceeded |roll| 40 deg or |pitch| 60 deg");
     }
@@ -1014,19 +1025,17 @@ Commands Controller::mode_commands(const RobotState &s, TimePoint now) {
     if (mode_ != Mode::kPassive && mode_ != Mode::kCrouch && mode_ != Mode::kStand && target_valid_) {
         Joints commanded = target_;
 
-        if (mode_ == Mode::kDance || learned_rollover_active()) {
+        if (learned_rollover_active()) {
             auto torques = config_.policy_adapter->policy_torques(commanded, s, mode_);
-            if (learned_rollover_active()) {
-                // Limit the initial torque and smooth the commands sent every control tick.
-                const auto previous_at = rollover_torque_at_ == TimePoint{} ? transition_at_ : rollover_torque_at_;
-                const double dt = std::clamp(seconds(now - previous_at), 0.0, .005);
-                rollover_torque_at_ = now;
-                const auto mix = static_cast<float>(-std::expm1(-dt / kRolloverTorqueFilterSeconds));
-                const float ramp = smoothstep(seconds(now - transition_at_), kRolloverTorqueRampSeconds);
-                for (std::size_t i = 0; i < kNumJoints; ++i) {
-                    const float previous = last_[i].torque_nm;
-                    torques[i] = previous + mix * (ramp * torques[i] - previous);
-                }
+            // Limit the initial torque and smooth the commands sent every control tick.
+            const auto previous_at = rollover_torque_at_ == TimePoint{} ? transition_at_ : rollover_torque_at_;
+            const double dt = std::clamp(seconds(now - previous_at), 0.0, .005);
+            rollover_torque_at_ = now;
+            const auto mix = static_cast<float>(-std::expm1(-dt / kRolloverTorqueFilterSeconds));
+            const float ramp = smoothstep(seconds(now - transition_at_), kRolloverTorqueRampSeconds);
+            for (std::size_t i = 0; i < kNumJoints; ++i) {
+                const float previous = last_[i].torque_nm;
+                torques[i] = previous + mix * (ramp * torques[i] - previous);
             }
             Commands commands{};
             for (std::size_t i = 0; i < kNumJoints; ++i) {
@@ -1035,9 +1044,15 @@ Commands Controller::mode_commands(const RobotState &s, TimePoint now) {
             }
             return remember(commands);
         }
-        if (mode_ == Mode::kWave || mode_ == Mode::kSit) {
+        if (mode_ == Mode::kWave || mode_ == Mode::kSit || mode_ == Mode::kDance) {
             Commands commands{};
             if (config_.smallcore_pd) {
+                if (mode_ == Mode::kDance && policy_frame_ > 0) {
+                    const float blend = std::clamp(seconds(now - policy_at_) / kDanceRampSeconds, 0.0, 1.0);
+                    for (std::size_t i = 0; i < kNumJoints; ++i) {
+                        commanded[i] = dance_from_[i] + blend * (target_[i] - dance_from_[i]);
+                    }
+                }
                 const auto &spec = config_.policy_adapter->spec_for(mode_);
                 const auto gains = config_.policy_adapter->policy_gains(mode_);
                 for (std::size_t i = 0; i < kNumJoints; ++i) {
@@ -1047,6 +1062,7 @@ Commands Controller::mode_commands(const RobotState &s, TimePoint now) {
                     commands[index].kp = gains.kp[i];
                     commands[index].kd = gains.kd[i];
                     commands[index].local_pd = true;
+                    commands[index].match_rpmsg_scan = mode_ == Mode::kDance;
                     commands[index].effort_limit = spec.effort_limit[i];
                     commands[index].velocity_limit = spec.velocity_limit;
                 }
@@ -1092,7 +1108,7 @@ VelocityCommand Controller::policy_command(TimePoint now) {
         return {};
     const bool command_fresh =
         velocity_at_ != TimePoint{} && now >= velocity_at_ && seconds(now - velocity_at_) <= config_.command_timeout;
-    if (command_fresh && (mode_ == Mode::kWalk || mode_ == Mode::kTerrain))
+    if (command_fresh && walking_mode(mode_))
         return ramp_velocity(velocity_, now);
     // A stale producer drops the input to zero and restarts its ramp after reconnecting.
     ramped_velocity_ = {};
@@ -1138,7 +1154,11 @@ PolicyRequest Controller::prepare_mode_observation(const RobotState &s, Velocity
         ? config_.policy_adapter->build_sit_observation(config_.sit_reference, s, previous_,
             (policy_frame_ + 1U) * kSkillControlDt, sit_exit_start_.value_or(std::numeric_limits<float>::infinity()))
         : config_.policy_adapter->build_observation(s, command, previous_, mode_, reference_time, {}, policy_frame_);
-    if (mode_ == Mode::kTerrain) {
+    if (mode_ == Mode::kSuperMimicRough) {
+        // SuperMimic consumes five complete frames, unlike the term-major CTS export.
+        update_history<5>(supermimic_history_, supermimic_history_initialized_, observation, HistoryOrder::kOldestFirst);
+        observation.assign(supermimic_history_.begin(), supermimic_history_.end());
+    } else if (mode_ == Mode::kTerrain) {
         update_history<5>(cts_history_, cts_history_initialized_, observation, HistoryOrder::kOldestFirst);
         const auto dims = config_.policy_adapter->observation_term_dimensions(mode_);
         std::vector<float> term_major;
@@ -1181,6 +1201,14 @@ void Controller::complete_policy(const PolicyRequest &request, const Action &act
             if (clip > 0)
                 value = std::clamp(value, -clip, clip);
         }
+        const bool local_dance = request.mode == Mode::kDance && config_.smallcore_pd;
+        Action command_action = accepted_action;
+        if (local_dance && target_valid_ && request.policy_frame > 0U) {
+            // Cancel alternating 25 Hz corrections at 50 Hz. Keep the reference and policy history intact.
+            for (std::size_t i = 0; i < kNumJoints; ++i) {
+                command_action[i] = .5F * (accepted_action[i] + previous_[i]);
+            }
+        }
         const float reference_time = request.mode == Mode::kWave
             ? next_wave_tick(wave_tick_, wave_raised_) * kSkillControlDt
             : request.mode == Mode::kDance ? request.policy_frame * kSkillControlDt : 0.F;
@@ -1189,7 +1217,13 @@ void Controller::complete_policy(const PolicyRequest &request, const Action &act
                 (request.policy_frame + 1U) * kSkillControlDt,
                 sit_exit_start_.value_or(std::numeric_limits<float>::infinity()))
             : config_.policy_adapter->action_to_hardware_targets(
-                accepted_action, request.mode, reference_time, {}, variant_index);
+                command_action, request.mode, reference_time, {}, variant_index);
+        if (local_dance) {
+            // A new result can arrive mid-ramp. Start at the last command, not the previous goal.
+            for (std::size_t i = 0; i < kNumJoints; ++i) {
+                dance_from_[i] = last_valid_ ? last_[i].position_rad : target_[i];
+            }
+        }
         target_ = target;
         target_variant_ = variant_index;
         previous_previous_ = previous_;

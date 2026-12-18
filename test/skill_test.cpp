@@ -31,7 +31,7 @@ void frame(go2::Controller &c, double time, bool tilted = false) {
 int main() {
     go2::ControllerConfig config = test_controller_config();
     // Both transports must preserve the policy's joint mapping and actuator limits.
-    for (auto mode : {Mode::kWave, Mode::kSit}) {
+    for (auto mode : {Mode::kWave, Mode::kSit, Mode::kDance}) {
         for (bool smallcore : {false, true}) {
             auto transport_config = config;
             transport_config.smallcore_pd = smallcore;
@@ -40,14 +40,35 @@ int main() {
             auto state = fresh(2.02);
             auto request = c.prepare_policy(state, at(2.02));
             assert(request);
-            c.complete_policy(*request, {}, at(2.02));
+            go2::Action action{};
+            action[0] = .25F;
+            c.complete_policy(*request, action, at(2.02));
             const auto commands = c.tick(state, at(2.02));
             const auto &spec = config.policy_adapter->spec_for(mode);
             const auto gains = config.policy_adapter->policy_gains(mode);
+            if (mode == Mode::kDance) {
+                const auto target = config.policy_adapter->action_to_hardware_targets(action, mode, 0.F);
+                const auto torque = config.policy_adapter->policy_torques(target, state, mode);
+                const auto entry = config.policy_adapter->action_to_hardware_targets({}, mode, 0.F);
+                const auto middle = c.tick(fresh(2.026), at(2.026));
+                const auto settled = c.tick(fresh(2.032), at(2.032));
+                assert(spec.velocity_limit == 30.F);
+                for (std::size_t i = 0; i < go2::kNumJoints; ++i) {
+                    if (smallcore) {
+                        near(commands[i].position_rad, entry[i]);
+                        near(middle[i].position_rad, .5F * (entry[i] + target[i]));
+                        near(settled[i].position_rad, target[i]);
+                        near(commands[i].velocity_rad_s, 0.F);
+                    } else {
+                        near(commands[i].torque_nm, torque[i]);
+                    }
+                }
+            }
             for (std::size_t i = 0; i < go2::kNumJoints; ++i) {
                 const auto &command = commands[spec.mapping[i]];
                 assert(command.mode == go2::MotorMode::kFoc);
                 assert(command.local_pd == smallcore);
+                assert(command.match_rpmsg_scan == (smallcore && mode == Mode::kDance));
                 if (smallcore) {
                     assert(command.kp == gains.kp[i] && command.kd == gains.kd[i]);
                     assert(command.effort_limit == spec.effort_limit[i]);
@@ -57,6 +78,43 @@ int main() {
                     assert(command.kp == 0 && command.kd == 0);
                 }
             }
+        }
+    }
+    // A replacement result must not jump to the unissued end of the previous ramp.
+    {
+        auto small = config;
+        small.smallcore_pd = true;
+        go2::Controller c(small);
+        start(c, Mode::kDance);
+        go2::Action action{};
+        action[0] = .5F;
+        auto state = fresh(2.02);
+        const auto first = c.prepare_policy(state, at(2.02));
+        assert(first);
+        c.complete_policy(*first, action, at(2.02));
+        const auto partial = c.tick(fresh(2.025), at(2.025));
+        state = fresh(2.026);
+        action[0] = -.5F;
+        const auto second = c.prepare_policy(state, at(2.026));
+        assert(second);
+        c.complete_policy(*second, action, at(2.026));
+        const auto replaced = c.tick(state, at(2.026));
+        const auto settled = c.tick(fresh(2.039), at(2.039));
+        // Opposite residuals cancel, but the reference still advances to frame one.
+        const auto target = config.policy_adapter->action_to_hardware_targets({}, Mode::kDance, .02F);
+        for (std::size_t i = 0; i < go2::kNumJoints; ++i) {
+            near(replaced[i].position_rad, partial[i].position_rad);
+            near(settled[i].position_rad, target[i]);
+        }
+        const auto third = c.prepare_policy(fresh(2.046), at(2.046));
+        assert(third);
+        const auto offset = config.policy_adapter->observation_term_offset(Mode::kDance, "last_action");
+        near(third->observation.at(offset), action[0]);
+        c.complete_policy(*third, action, at(2.046));
+        const auto held = c.tick(fresh(2.059), at(2.059));
+        const auto expected = config.policy_adapter->action_to_hardware_targets(action, Mode::kDance, .04F);
+        for (std::size_t i = 0; i < go2::kNumJoints; ++i) {
+            near(held[i].position_rad, expected[i]);
         }
     }
     // Accepted actions own the wave clock. Rejected work must not skip a reference frame.

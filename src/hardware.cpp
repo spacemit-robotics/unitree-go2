@@ -914,6 +914,7 @@ void record_transmission(JointTransmission &previous, const JointCommand &comman
 
 struct MotorBank::LegRuntime {
     NativeUartProgress native_uart;
+    RpmsgTiming rpmsg{};
     mutable std::mutex mutex;
     std::array<JointCommand, kMotorsPerLeg> commands{};
     std::array<TimedJointFeedback, kMotorsPerLeg> feedback{};
@@ -1045,6 +1046,7 @@ MotorSnapshot MotorBank::snapshot() const {
         result.leg_errors[leg_index] = leg.error;
         result.startup_pose_invalid = result.startup_pose_invalid || leg.startup_pose_invalid;
         auto &timing = result.leg_timing[leg_index];
+        timing.rpmsg = leg.rpmsg;
         timing.completed_sweeps = leg.completed_sweeps;
         timing.period_samples = leg.period_samples;
         timing.transaction_failures = leg.transaction_failures;
@@ -1414,13 +1416,16 @@ void MotorBank::run_rpmsg_leg(std::size_t leg_index) {
             std::uint64_t sent_generation = std::numeric_limits<std::uint64_t>::max();
             startup_complete = true;
             std::array<std::uint32_t, kMotorsPerLeg> previous_samples{};
+            bool match_scan = false;
+            auto previous_scan = state.sweeps;
+            RpmsgTiming timing{};
             bool previously_forced = false;
             bool previously_expired = false;
             auto next_sweep = SteadyClock::now();
             while (running_.load()) {
-                // The UART worker keeps its own 2 ms scan. Linux exchanges
-                // are paced independently of policy updates.
-                next_sweep += std::chrono::milliseconds(1);
+                // The small core scans once per 2 ms. Avoid polling the same scan twice
+                // during dance while keeping the controller and watchdog clocks independent.
+                next_sweep += std::chrono::milliseconds(match_scan ? 2 : 1);
                 const auto sweep_started = SteadyClock::now();
                 if (next_sweep < sweep_started)
                     next_sweep = sweep_started;
@@ -1451,7 +1456,14 @@ void MotorBank::run_rpmsg_leg(std::size_t leg_index) {
                     const auto rotor = anchor.to_rotor_command(commands[id], config.calibration[id]);
                     targets[id] = rotor;
                 }
+                const bool paced = targets[0].local_pd && commands[0].match_rpmsg_scan;
+                if (paced != match_scan) {
+                    timing = {};
+                    timing.scan_paced = paced;
+                    match_scan = paced;
+                }
                 bool have_snapshot = false;
+                const auto exchange_start = SteadyClock::now();
                 // SET already returns a complete snapshot. Reuse it to avoid a
                 // second round trip in the feedback-dependent torque loop.
                 // GET alone never retransmits targets or renews the watchdog.
@@ -1491,6 +1503,12 @@ void MotorBank::run_rpmsg_leg(std::size_t leg_index) {
                 if (get_result < 0 || (state.flags & GO2_RPC_FAULT))
                     throw MotorTransportError("smallcore transport, watchdog or motor fault");
                 const auto received = SteadyClock::now();
+                const double rtt = std::chrono::duration<double, std::milli>(received - exchange_start).count();
+                ++timing.replies;
+                timing.repeated_scans += timing.replies > 1 && state.sweeps == previous_scan;
+                previous_scan = state.sweeps;
+                timing.total_ms += rtt;
+                timing.max_ms = std::max(timing.max_ms, rtt);
                 for (std::size_t id = 0; id < kMotorsPerLeg; ++id) {
                     if (!state.valid[id] || state.age_ms[id] >= 300 || state.motors[id].error)
                         throw MotorTransportError("smallcore motor feedback missing, stale or faulted");
@@ -1515,6 +1533,7 @@ void MotorBank::run_rpmsg_leg(std::size_t leg_index) {
                 }
                 {
                     std::lock_guard<std::mutex> lock(runtime.mutex);
+                    runtime.rpmsg = timing;
                     ++runtime.completed_sweeps;
                     if (runtime.previous_sweep_completed_at != SteadyClock::time_point{}) {
                         const double period =

@@ -22,7 +22,7 @@ Unitree Go2 方案使用 SpacemiT K3 运行 ROS 2 控制程序，在大核 Linux
 
 网页服务和 SBUS 输入作为独立 ROS 2 节点运行；策略推理与硬件适配由 `go2_node` 在进程内调用。手机、PC 和 Android 客户端连接同一板端服务，模式与速度指令由主控统一处理。
 
-平地行走、综合地形、坐下、前跳、招手、倒地自起和舞蹈使用 ONNX 策略。站立和蹲下由应用控制流程实现。网页还提供白灯开关和摄像头预览。
+平地行走、综合地形、SuperMimic、坐下、前跳、招手、倒地自起和舞蹈使用 ONNX 策略。站立和蹲下由应用控制流程实现。网页还提供白灯开关和摄像头预览。
 
 ### 1.2 控制与策略推理
 
@@ -95,7 +95,9 @@ application/ros2/unitree-go2/
 
 载板丝印与逻辑腿位的对应关系以上表为准。小核服务名沿用固件协议命名，逻辑腿位按上表映射，不能按服务名后缀判断。SBUS 板载接收链路已包含反相。大核模式由 Linux 直接操作四路电机 UART；小核模式由小核操作这些 UART，Linux 通过 G2MR v2 RPMsg 服务下发目标并读取反馈。两种模式下，BMI270、SBUS 和状态灯均由 Linux 使用。
 
-小核模式需预装匹配的 G2MR v2 电机服务固件，应用自动识别四路服务所在的 RPMsg 总线。坐下与招手需要固件支持本地 PD（`SET_PD`）及力矩速度限幅。
+小核模式需预装匹配的 G2MR v2 电机服务固件。应用自动识别四路服务所在的 RPMsg 总线。坐下、招手和舞蹈使用本地 PD（`SET_PD`）。大核下发目标位置、增益和限幅参数，小核根据最新电机反馈计算力矩并按转速限幅。
+
+控制器仅在小核模式下对舞蹈动作做平滑处理。舞蹈策略每 20 毫秒输出一次修正量。为抑制 25 Hz 的交替振荡，控制器直接使用首帧修正量，后续取相邻两帧修正量的均值。约 10 毫秒的延迟只影响修正量。参考动作仍按原帧播放，模型仍接收上一帧未经平均的动作。大核用 12 毫秒线性过渡到新目标，每条腿的 RPMsg 通信周期为 2 毫秒，与小核电机扫描周期一致。
 
 `new_bigcore` 和 `new_smallcore` 均按定制底板上 BMI270 的名义安装方向提供绕 Z 轴 180° 的方向补偿；本机测得的安装补偿可在 `/etc/unitree-go2/robot.yaml` 中覆盖。
 
@@ -225,6 +227,7 @@ ROS 2 及组件依赖由 SDK 构建环境和应用的 `package.xml` 管理。Wi-
 | --- | --- |
 | 平地行走 | `go2_blind_rough.onnx` |
 | 综合地形 | `go2_terrain.onnx` |
+| SuperMimic、导航和 AI | `go2_supermimic_rough.onnx` |
 | 招手 | `go2_wave.onnx` |
 | 前跳 | `go2_forward_jump.onnx` |
 | 坐下 | `go2_sit.onnx` |
@@ -238,7 +241,7 @@ cd /root/spacemit_robot
 python3 application/ros2/unitree-go2/scripts/download_models_go2.py
 ```
 
-成功时输出 `Verified 7 files`，模型位于 `application/ros2/unitree-go2/policy/`。脚本跳过已通过校验的文件。
+成功时输出 `Verified 8 files`。如果已安装原有的 7 个模型，重新运行同一命令即可。脚本会跳过校验通过的文件，将缺少的 SuperMimic 模型下载到 `application/ros2/unitree-go2/policy/`。下载后按 3.4 节重新构建并安装应用。
 
 `config/policies.yaml` 定义策略参数并记录模型来源，`resources/motions/` 保存参考轨迹，随应用构建安装。版权和许可见应用目录的 `NOTICE` 与 `LICENSE`；项目自训权重采用 Apache-2.0，第三方综合地形权重采用 MIT。
 
@@ -447,11 +450,11 @@ Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2
 网页操作按以下顺序进行：
 
 1. 需要网页控制时，将遥控器置于网页控制档，或关闭遥控器并等待控制权移交。
-2. 使用“站立”“蹲下”控制固定姿态；进入“平地行走”或“综合地形”后，再操作摇杆。左摇杆控制前后与横移，右摇杆控制转向。
+2. 使用“站立”“蹲下”控制固定姿态；要使用摇杆，先在第 1 页选择“平地行走”或“综合地形”，也可在第 3 页选择“SuperMimic”。左摇杆控制前后与横移，右摇杆控制转向。
 3. 松开摇杆后速度指令回零，当前运动模式仍然保留。需要休息时使用“正常休眠”，程序完成当前动作的退出流程后蹲下并进入被动。
 4. 需要立即中断当前动作时使用“紧急制动”，程序跳过动作退出流程，直接进入蹲下和被动流程。
 
-“坐下”是策略动作，“蹲下”是固定姿态控制，两者用途不同。“倒地自起”用于翻正倒地的机器狗。页面上的“导航”和“AI”用于切换外部速度输入，路径规划或 AI 决策程序需要另外接入。
+“坐下”是策略动作，“蹲下”是固定姿态控制，两者用途不同。“倒地自起”用于翻正倒地的机器狗。第 3 页的“SuperMimic”使用网页摇杆。“导航”和“AI”使用同一个模型，分别接收外部程序发布的 `/cmd_vel` 和 `/cmd_vel_ai`，此时网页摇杆不控制行走。
 
 停止时先让机器狗蹲下，再在启动终端按 `Ctrl+C`。
 
@@ -609,8 +612,9 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 | `crouch` | 蹲下 |
 | `walk` | 平地行走，接收速度指令 |
 | `terrain` | 综合地形，接收速度指令 |
-| `navigation` | 平地行走，使用外部 `/cmd_vel` 速度 |
-| `ai_agent` | 平地行走，使用外部 `/cmd_vel_ai` 速度 |
+| `supermimic_rough` | SuperMimic，前后速度上限 0.75 m/s，横移 0.35 m/s，转向 1 rad/s |
+| `navigation` | SuperMimic，使用外部 `/cmd_vel` 速度 |
+| `ai_agent` | SuperMimic，使用外部 `/cmd_vel_ai` 速度 |
 | `wave` | 招手 |
 | `sit` | 坐下动作 |
 | `forward_jump` | 前跳 |
@@ -621,7 +625,7 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 
 服务返回 `accepted` 和 `message`。`accepted: true` 表示请求已接受，站立过渡或动作执行可能仍在进行；结合 `/go2/status` 查看当前模式和原因。请求被拒绝时，先阅读 `message`，核对控制权、设备状态和策略加载结果。
 
-终端持续发送速度时，使用 `navigation` 模式和 `/cmd_vel`，由主控选择该输入，避免网页摇杆的周期指令覆盖终端指令。该模式使用平地行走策略。先请求切换模式：
+从终端持续发送速度指令时，先切换到 `navigation` 模式。主控会使用 SuperMimic 策略，并从 `/cmd_vel` 读取速度，避免网页摇杆覆盖终端指令。
 
 ```bash
 ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: navigation}'
@@ -675,7 +679,7 @@ ros2 topic hz /joint_states
 
 状态中显示的控制来源反映网页与遥控器的仲裁结果；直接使用 `/go2/set_mode` 和 `/cmd_vel_direct` 的终端输入不受该仲裁限制。接入外部程序时，明确由谁发送速度，避免并行使用多个输入源。
 
-导航和 AI 输入共用平地行走策略。通过模式服务选择 `navigation` 或 `ai_agent` 后，主控才转发对应速度话题，切换输入时会清除旧速度。应用提供输入通道，建图、路径规划和 AI 决策由外部程序实现。
+导航和 AI 共用 SuperMimic 策略。缺少 `go2_supermimic_rough.onnx` 时，手动 SuperMimic、导航和 AI 均不可用。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
 
 ## 6. 常见问题
 

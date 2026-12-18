@@ -38,6 +38,8 @@ const char* mode_display(Mode mode) {
             return "招手";
         case Mode::kTerrain:
             return "地形";
+        case Mode::kSuperMimicRough:
+            return "SuperMimic";
         case Mode::kRollover:
             return "倒地自起";
     }
@@ -266,6 +268,8 @@ Node::Node() : rclcpp::Node("go2") {
         RCLCPP_INFO(get_logger(), "已加载倒地自起 ONNX 策略");
     if (policy_->has_model(Mode::kDance))
         RCLCPP_INFO(get_logger(), "已加载舞蹈 ONNX 策略");
+    if (policy_->has_model(Mode::kSuperMimicRough))
+        RCLCPP_INFO(get_logger(), "已加载 SuperMimic ONNX 策略");
     control_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     policy_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     rclcpp::SubscriptionOptions subscription_options;
@@ -371,6 +375,8 @@ Node::Node() : rclcpp::Node("go2") {
                     throw std::runtime_error("缺少倒地自起模型");
                 if (requested_mode == Mode::kDance && !policy_->has_model(requested_mode))
                     throw std::runtime_error("缺少舞蹈模型");
+                if (requested_mode == Mode::kSuperMimicRough && !policy_->has_model(requested_mode))
+                    throw std::runtime_error("缺少 SuperMimic 模型");
                 const auto previous_mode = controller_->status().mode;
                 const auto result = rollover_step ? controller_->step_rollover(state, now) :
                     controller_->set_mode(requested_mode, state, now, request->mode == "passive");
@@ -389,9 +395,7 @@ Node::Node() : rclcpp::Node("go2") {
                     const bool ai_agent_changed =
                         ai_agent_mode_.exchange(ai_agent, std::memory_order_relaxed) != ai_agent;
                     if (navigation_changed || ai_agent_changed) {
-                        // Walk/navigation/AI-agent share one policy, so set_mode alone
-                        // does not clear the old source's cached velocity when ownership
-                        // changes.
+                        // Navigation, AI and manual SuperMimic can switch owners without a policy change.
                         controller_->set_velocity({}, now);
                         direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
                     }
@@ -680,13 +684,23 @@ void Node::control_tick() {
         RCLCPP_INFO(get_logger(),
             "调试摘要：遥控器状态见go2_sbus；IMU数据=%s（新鲜=%s）；电机反馈=%s（%zu/12）；"
             "初始启动范围=%s（%zu/12）；电机命令=%s（FOC=%zu/12）；模式=%s；"
-            "策略请求/完成/失败=%lu/%lu/%lu；推理耗时=%.2f毫秒",
+            "策略请求/完成/失败=%lu/%lu/%lu；推理耗时=%.2f毫秒；控制周期均值/最大值=%.3f/%.3f毫秒",
             imu_received ? "有" : "无", imu_fresh ? "是" : "否", motor_valid == kNumGo2Motors ? "齐全" : "不全",
             motor_valid, motor_anchored == kNumGo2Motors ? "已通过" : "未通过", motor_anchored,
             foc_commands > 0 ? "已发送" : "未发送", foc_commands, mode_display(status_snapshot.mode),
             static_cast<unsigned long>(debug_policy_requests_.exchange(0, std::memory_order_relaxed)),
             static_cast<unsigned long>(debug_policy_completed_.exchange(0, std::memory_order_relaxed)),
-            static_cast<unsigned long>(debug_policy_failed_.exchange(0, std::memory_order_relaxed)), inference_ms_.load());
+            static_cast<unsigned long>(debug_policy_failed_.exchange(0, std::memory_order_relaxed)), inference_ms_.load(),
+            period_count_ ? period_sum_ms_ / period_count_ : 0.0, period_max_ms_);
+        if (commands[0].match_rpmsg_scan) {
+            for (std::size_t leg = 0; leg < kNumGo2Legs; ++leg) {
+                const auto& rpc = state.motors.leg_timing[leg].rpmsg;
+                if (!rpc.scan_paced || rpc.replies == 0) continue;
+                RCLCPP_INFO(get_logger(), "舞蹈 %s RPMsg 累计往返均值/最大值=%.3f/%.3f毫秒，重复扫描=%lu/%lu",
+                    kGo2LegNames[leg], rpc.total_ms / rpc.replies, rpc.max_ms,
+                    static_cast<unsigned long>(rpc.repeated_scans), static_cast<unsigned long>(rpc.replies));
+            }
+        }
         last_report_ = now;
         period_sum_ms_ = period_max_ms_ = 0;
         period_count_ = 0;

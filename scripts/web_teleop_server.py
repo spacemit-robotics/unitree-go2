@@ -46,9 +46,10 @@ MODES = {
     "walk": "walk",
     "wave": "wave",
     "terrain": "terrain",
+    "supermimic_rough": "supermimic_rough",
     "rollover": "rollover",
-    "navigation": "walk",
-    "ai_agent": "walk",
+    "navigation": "navigation",
+    "ai_agent": "ai_agent",
 }
 # Accept the largest command envelope used by the current policies.  The
 # browser chooses the mode-specific envelope, and the controller applies the
@@ -561,11 +562,8 @@ class Go2WebNode(Node):
             result = {"accepted": False, "message": "/go2/set_mode service is not available"}
         else:
             request = SetMode.Request()
-            # Keep the navigation / AI-agent mode name across the service
-            # boundary.  The controller maps it to the flat ONNX policy, while
-            # go2_node uses the name to enable `/cmd_vel` (or `/cmd_vel_ai`)
-            # -> `/cmd_vel_direct` forwarding.
-            request.mode = requested if requested in ("navigation", "ai_agent") else mode
+            # The controller picks the policy. Keep the name so the node can select its velocity source.
+            request.mode = mode
             future = self.mode_client.call_async(request)
             event = threading.Event()
             result = {"accepted": False, "message": "service call timed out"}
