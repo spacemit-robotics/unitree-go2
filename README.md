@@ -4,6 +4,8 @@
 物料清单、接线、SDK 下载和完整配置与标定流程见 [使用说明](docs/usage.md)。
 小核模式需预装匹配的 G2MR v2 电机服务固件，模型推理仍在 Linux 大核运行。
 
+需要通过 Omni Agent 进行语音或文字交互时，参见[可选的 Go2 适配器](integrations/omni_agent/README.md)。默认启动流程不会运行它。
+
 ## 直接运行
 
 以下命令在 K3 板端以 root 执行，SDK 位于 `/root/spacemit_robot`，两种硬件方案共用。

@@ -1,0 +1,24 @@
+# omni-agent conformance body 的测试配置：测试模式（假 go2 + 测试口），每条用例前复位、重起 runtime。
+# test_conformance.py 复制到临时目录后运行，使用同一套 Python 环境。
+socket = "run/body.sock"
+test_socket = "run/test.sock"
+
+[process]
+start = ["python3", "-m", "go2_runtime", "--config", "test.json", "--test-mode", "--test-socket", "run/test.sock"]
+reset = ["python3", "reset.py"]
+ready_timeout_s = 15
+
+[limits]
+stop_receipt_s = 2
+settle_s = 0.5
+lease_margin_s = 1
+backlog_mb = 2                       # runtime 积压 2 MiB 就断开
+
+[actions]
+short = { capability_id = "sit" }
+long = { capability_id = "move_relative", args = { direction = "forward", distance_m = 2.0 } }
+
+[expect]
+total = 33
+skip = []
+na = []

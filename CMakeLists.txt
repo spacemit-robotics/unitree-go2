@@ -63,6 +63,21 @@ install(DIRECTORY clients/web DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY docs DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY policy DESTINATION share/${PROJECT_NAME} OPTIONAL
         FILES_MATCHING PATTERN "*.onnx")
+# Only the complete robot target ships the optional agent. The existing ROS launch stays unchanged.
+option(GO2_INSTALL_AGENT "Install the Omni Agent integration in a native SDK prefix" OFF)
+if(DEFINED ENV{BUILD_TARGET_FILE} AND EXISTS "$ENV{BUILD_TARGET_FILE}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "$ENV{BUILD_TARGET_FILE}")
+  execute_process(COMMAND jq -r
+    [[.enabled_package_options["application/ros2/unitree-go2"].enabled_integrations // [] | index("omni_agent") != null]]
+    "$ENV{BUILD_TARGET_FILE}" OUTPUT_VARIABLE go2_agent_selected
+    OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE go2_target_status)
+  if(NOT go2_target_status EQUAL 0)
+    message(FATAL_ERROR "Cannot read Go2 target options")
+  endif()
+endif()
+if(GO2_INSTALL_AGENT OR go2_agent_selected)
+  include(integrations/omni_agent/install.cmake)
+endif()
 install(PROGRAMS scripts/web_teleop_server.py scripts/go2_network.py
         scripts/download_models_go2.py
         scripts/start-go2.sh DESTINATION lib/${PROJECT_NAME})

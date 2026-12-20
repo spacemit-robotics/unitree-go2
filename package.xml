@@ -37,6 +37,12 @@
   <export>
     <build_type>ament_cmake</build_type>
     <system_depend>nlohmann-json3-dev</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">pkg-config</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">libjpeg-dev</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">mpp</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">python3-yaml</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-rclpy</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-nav-msgs</system_depend>
   </export>
   <exec_depend>python3-yaml</exec_depend>
 </package>
