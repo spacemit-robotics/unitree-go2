@@ -151,6 +151,16 @@ python3 -B -m unittest discover -s tests -v
 测试配置在 [tests/conformance](tests/conformance)。只有测试进程能使用假驱动和测试口。
 正式入口不提供离线清除锁存的命令。
 
+### SDK 持续集成
+
+[test.yaml](../../test.yaml) 在 PR 和定时检查中分别运行原有运控回归和 `go2-omni-agent-regression`。
+后者在临时 Python 虚拟环境中安装同一 SDK 工作区的 Omni Agent 及 `conformance`、`vision` 依赖，
+运行上述完整回归。安装依赖需要可用的 Python 包源，测试期间使用模拟设备和本机模型接口。
+
+SDK 应同步 Python 版 `omni-agent` 项目。测试优先使用 `components/omni_agent`，
+迁移前的清单可使用 `application/native/omni_agent`。两处都缺少 `pyproject.toml` 时该项检查失败。
+单独编译或启动普通 Go2 运控不需要安装 Omni Agent。
+
 ## 单独集成适配器
 
 先由现场操作员确认机器人已趴稳、独立停止手段有效，再安排切换。保留原配置和状态备份。

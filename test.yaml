@@ -37,3 +37,37 @@ tests:
       ctest --test-dir output/build/ros2/application/unitree_go2 \
           --no-tests=error --output-on-failure -j4 \
           --output-junit "$SROBOTIS_TEST_ARTIFACT_DIR/ctest.xml"
+
+  - name: go2-omni-agent-regression
+    description: >
+      Runs the Go2 adapter suite, including text interaction and strict body/1
+      conformance, against the SDK checkout of Omni Agent using fake devices.
+    category: functional
+    scopes: [pr, scheduled]
+    timeout_s: 900
+    workdir: module
+    requires:
+      commands: [python3]
+      network: true
+    command: |
+      set -eu
+      agent="$SROBOTIS_ROOT/components/omni_agent"
+      # The previous SDK manifest checks out the same project under application/native.
+      if [ ! -f "$agent/pyproject.toml" ]; then
+          agent="$SROBOTIS_ROOT/application/native/omni_agent"
+      fi
+      if [ ! -f "$agent/pyproject.toml" ]; then
+          echo "Sync the Python Omni Agent project in components/omni_agent or application/native/omni_agent before running this suite." >&2
+          exit 1
+      fi
+
+      # Keep staged and system packages from shadowing the checkout under test.
+      unset PYTHONPATH
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      python3 -m venv "$work/venv"
+      export PATH="$work/venv/bin:$PATH"
+      python3 -m pip install "${agent}[conformance,vision]"
+      cd integrations/omni_agent
+      test -f tests/test_conformance.py
+      PYTHONPATH="$PWD/src" python3 -B -m unittest discover -s tests -v
