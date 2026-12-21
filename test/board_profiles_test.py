@@ -7,6 +7,7 @@
 import copy
 import importlib.util
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -332,10 +333,21 @@ with tempfile.TemporaryDirectory() as temp:
         (directory / "smp_affinity_list").write_text("0-7\n")
         (directory / "effective_affinity_list").symlink_to("smp_affinity_list")
     config = base / "robot.yaml"
-    for profile, cpu, expected in (("new_bigcore", "7", range(1, 7)), ("new_smallcore", "3", (1, 2, 7))):
+    for profile, expected in (("new_bigcore", range(1, 7)), ("new_smallcore", (1, 2, 7))):
+        lines = (root / "config/systemd" / f"{profile}.conf").read_text().splitlines()
+        assert "CPUAffinity=3" in lines and "AllowedCPUs=3" in lines
+        env = {}
+        for line in lines:
+            if line.startswith("Environment="):
+                env.update(item.split("=", 1) for item in shlex.split(line.removeprefix("Environment=")))
+        assert env["GO2_AFFINITY_PROFILE"] == profile
+        assert env["GO2_CONTROL_CPU"] == env["GO2_MOTOR_CPU"] == env["GO2_WEB_CPUS"] == "3"
+        assert env["GO2_CONTROL_RR_PRIORITY"] == "9"
+        with patch.dict(os.environ, env):
+            assert node_prefixes(board_profile=profile) == ["", "", "taskset -c 3"]
         config.write_text(f"robot:\n  board_profile: {profile}\n")
         with patch.object(affinity, "os") as sched:
-            sched.environ = {"GO2_CONTROL_CPU": cpu}
+            sched.environ = env
             sched.getenv.return_value = str(config)
             sched.SCHED_RR = os.SCHED_RR
             sched.sched_param = os.sched_param
@@ -345,7 +357,7 @@ with tempfile.TemporaryDirectory() as temp:
             affinity.apply(profile)
             for i in range(1, 8):
                 path = affinity.PROC / "irq" / str(i) / "smp_affinity_list"
-                assert path.read_text().strip() == (cpu if i in expected else "0-7")
+                assert path.read_text().strip() == ("3" if i in expected else "0-7")
             if profile == "new_smallcore":
                 sched.sched_setscheduler.assert_called_once_with(123, os.SCHED_RR, os.sched_param(8))
                 assert affinity.RX_CPU.read_text().strip() == "3"
