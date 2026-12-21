@@ -507,16 +507,18 @@ systemctl enable --now go2.service
 | 启动程序 | `systemctl start go2.service` |
 | 取消自启并停止 | `systemctl disable --now go2.service` |
 
-**可选的实时调度和绑核**。默认情况下，1 kHz 运控线程 `go2_ctrl` 继承进程的调度策略和 CPU 范围。可在服务环境中设置 `GO2_CONTROL_CPU`、`GO2_CONTROL_RR_PRIORITY`（0 表示继承，1–9 为实时轮转优先级）、`GO2_MOTOR_CPU`（定制底板四路电机通信）和 `GO2_WEB_CPUS`（网页进程，例如 `6,7`）。实时调度需要相应权限。
+**可选的实时调度和绑核**。默认情况下，1 kHz 运控线程 `go2_ctrl` 继承进程的调度策略和 CPU 范围。可在服务环境中设置 `GO2_CONTROL_CPU`、`GO2_CONTROL_RR_PRIORITY`（0 表示继承，1–9 为实时轮转优先级）、`GO2_MOTOR_CPU`（定制底板四路电机通信）和 `GO2_WEB_CPUS`（网页进程）。实时调度需要相应权限。
 
 使用标准接线的 K3 CoM260 定制底板可选用下列一个配置。停止服务后，将 `config/systemd/` 中与 `robot.board_profile` 一致的文件安装为 `/etc/systemd/system/go2.service.d/affinity.conf`。USB 方案保持默认设置。
 
-| 配置文件 | 普通任务 | 运控及电机通信 |
-| --- | --- | --- |
-| `new_bigcore.conf` | CPU6 | CPU7，运控 RR9，原生 UART 电机线程 RR10 |
-| `new_smallcore.conf` | CPU0–2、4–7，网页 CPU6–7 | CPU3，运控 RR9，RPMsg 收包线程 `vq0` RR8 |
+两套配置都将 `go2.service` 及其子进程限制在 CPU3，包括 ROS 2、策略推理、运控、电机通信、SBUS、网页和 WebRTC。相关设备中断也绑定到 CPU3。
 
-两套配置都会调整设备中断亲和性，包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。要取消配置，先停止服务，再移除 `affinity.conf`。修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
+| 配置文件 | 电机通信方式 | 实时轮转优先级 |
+| --- | --- | --- |
+| `new_bigcore.conf` | 大核直连 UART | 运控 RR9，电机线程 RR10 |
+| `new_smallcore.conf` | 小核 RPMsg | 运控 RR9，收包线程 `vq0` RR8 |
+
+中断绑定范围包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。要取消配置，先停止服务，再移除 `affinity.conf`。修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
 
 ### 5.4 通过串口更换 Wi-Fi
 
