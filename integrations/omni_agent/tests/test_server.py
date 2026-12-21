@@ -102,6 +102,13 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ServerTest(ServerCase):
+    async def test_ai_uses_flat_walk_in_test_mode(self):
+        await self.start()
+        status = self.body.link.status()
+        self.assertEqual(status.mode, "walk")
+        self.assertTrue(status.ai_agent_enabled)
+        self.assertFalse(status.navigation_enabled)
+
     async def test_peer_eof_closes_both_body_and_test_connections(self):
         await self.start()
         for name in ("body", "test"):

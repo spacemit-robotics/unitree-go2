@@ -225,9 +225,9 @@ ROS 2 及组件依赖由 SDK 构建环境和应用的 `package.xml` 管理。Wi-
 
 | 功能 | ONNX 文件 |
 | --- | --- |
-| 平地行走 | `go2_blind_rough.onnx` |
+| 平地行走、导航和 AI | `go2_blind_rough.onnx` |
 | 综合地形 | `go2_terrain.onnx` |
-| SuperMimic、导航和 AI | `go2_supermimic_rough.onnx` |
+| 手动 SuperMimic | `go2_supermimic_rough.onnx` |
 | 招手 | `go2_wave.onnx` |
 | 前跳 | `go2_forward_jump.onnx` |
 | 坐下 | `go2_sit.onnx` |
@@ -241,7 +241,7 @@ cd /root/spacemit_robot
 python3 application/ros2/unitree-go2/scripts/download_models_go2.py
 ```
 
-成功时输出 `Verified 8 files`。如果已安装原有的 7 个模型，重新运行同一命令即可。脚本会跳过校验通过的文件，将缺少的 SuperMimic 模型下载到 `application/ros2/unitree-go2/policy/`。下载后按 3.4 节重新构建并安装应用。
+成功时输出 `Verified 8 files`。升级时重新运行同一命令即可。脚本会跳过校验通过的文件，下载缺失或校验不匹配的模型，包括旧版同名平地模型的更新。下载后按 3.4 节重新构建并安装应用。
 
 `config/policies.yaml` 定义策略参数并记录模型来源，`resources/motions/` 保存参考轨迹，随应用构建安装。版权和许可见应用目录的 `NOTICE` 与 `LICENSE`；项目自训权重采用 Apache-2.0，第三方综合地形权重采用 MIT。
 
@@ -454,7 +454,7 @@ Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2
 3. 松开摇杆后速度指令回零，当前运动模式仍然保留。需要休息时使用“正常休眠”，程序完成当前动作的退出流程后蹲下并进入被动。
 4. 需要立即中断当前动作时使用“紧急制动”，程序跳过动作退出流程，直接进入蹲下和被动流程。
 
-“坐下”是策略动作，“蹲下”是固定姿态控制，两者用途不同。“倒地自起”用于翻正倒地的机器狗。第 3 页的“SuperMimic”使用网页摇杆。“导航”和“AI”使用同一个模型，分别接收外部程序发布的 `/cmd_vel` 和 `/cmd_vel_ai`，此时网页摇杆不控制行走。
+“坐下”是策略动作，“蹲下”是固定姿态控制，两者用途不同。“倒地自起”用于翻正倒地的机器狗。第 3 页的“SuperMimic”使用网页摇杆。“导航”和“AI”使用平地行走模型，分别接收外部程序发布的 `/cmd_vel` 和 `/cmd_vel_ai`，此时网页摇杆不控制行走。
 
 停止时先让机器狗蹲下，再在启动终端按 `Ctrl+C`。
 
@@ -506,6 +506,17 @@ systemctl enable --now go2.service
 | 停止程序 | `systemctl stop go2.service` |
 | 启动程序 | `systemctl start go2.service` |
 | 取消自启并停止 | `systemctl disable --now go2.service` |
+
+**可选的实时调度和绑核**。默认情况下，1 kHz 运控线程 `go2_ctrl` 继承进程的调度策略和 CPU 范围。可在服务环境中设置 `GO2_CONTROL_CPU`、`GO2_CONTROL_RR_PRIORITY`（0 表示继承，1–9 为实时轮转优先级）、`GO2_MOTOR_CPU`（定制底板四路电机通信）和 `GO2_WEB_CPUS`（网页进程，例如 `6,7`）。实时调度需要相应权限。
+
+使用标准接线的 K3 CoM260 定制底板可选用下列一个配置。停止服务后，将 `config/systemd/` 中与 `robot.board_profile` 一致的文件安装为 `/etc/systemd/system/go2.service.d/affinity.conf`。USB 方案保持默认设置。
+
+| 配置文件 | 普通任务 | 运控及电机通信 |
+| --- | --- | --- |
+| `new_bigcore.conf` | CPU6 | CPU7，运控 RR9，原生 UART 电机线程 RR10 |
+| `new_smallcore.conf` | CPU0–2、4–7，网页 CPU6–7 | CPU3，运控 RR9，RPMsg 收包线程 `vq0` RR8 |
+
+两套配置都会调整设备中断亲和性，包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。要取消配置，先停止服务，再移除 `affinity.conf`。修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
 
 ### 5.4 通过串口更换 Wi-Fi
 
@@ -613,8 +624,8 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 | `walk` | 平地行走，接收速度指令 |
 | `terrain` | 综合地形，接收速度指令 |
 | `supermimic_rough` | SuperMimic，前后速度上限 0.75 m/s，横移 0.35 m/s，转向 1 rad/s |
-| `navigation` | SuperMimic，使用外部 `/cmd_vel` 速度 |
-| `ai_agent` | SuperMimic，使用外部 `/cmd_vel_ai` 速度 |
+| `navigation` | 平地行走，使用外部 `/cmd_vel` 速度 |
+| `ai_agent` | 平地行走，使用外部 `/cmd_vel_ai` 速度 |
 | `wave` | 招手 |
 | `sit` | 坐下动作 |
 | `forward_jump` | 前跳 |
@@ -625,7 +636,7 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 
 服务返回 `accepted` 和 `message`。`accepted: true` 表示请求已接受，站立过渡或动作执行可能仍在进行；结合 `/go2/status` 查看当前模式和原因。请求被拒绝时，先阅读 `message`，核对控制权、设备状态和策略加载结果。
 
-从终端持续发送速度指令时，先切换到 `navigation` 模式。主控会使用 SuperMimic 策略，并从 `/cmd_vel` 读取速度，避免网页摇杆覆盖终端指令。
+从终端持续发送速度指令时，先切换到 `navigation` 模式。主控会使用平地行走策略，并从 `/cmd_vel` 读取速度，避免网页摇杆覆盖终端指令。
 
 ```bash
 ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: navigation}'
@@ -679,7 +690,7 @@ ros2 topic hz /joint_states
 
 状态中显示的控制来源反映网页与遥控器的仲裁结果；直接使用 `/go2/set_mode` 和 `/cmd_vel_direct` 的终端输入不受该仲裁限制。接入外部程序时，明确由谁发送速度，避免并行使用多个输入源。
 
-导航和 AI 共用 SuperMimic 策略。缺少 `go2_supermimic_rough.onnx` 时，手动 SuperMimic、导航和 AI 均不可用。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
+平地行走、导航和 AI 共用 `walk` 策略。通过 `navigation_enabled` 和 `ai_agent_enabled` 区分当前速度来源。缺少 `go2_supermimic_rough.onnx` 时仅影响手动 SuperMimic。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
 
 ## 6. 常见问题
 

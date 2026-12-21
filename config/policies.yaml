@@ -399,14 +399,14 @@ model_manifest:
       path: go2_blind_rough.onnx
       label: 平地行走
       contract: isaaclab_blind_rough_obs45_action12_joint_type_major_50hz
-      source_commit: 089b0a6e6f0f4c3e2f3f573ee3f897f985afeed5
-      training_variant: v2_terrain_only/2026-10-28_10-56-56_blind_rough_v2_terrain_only
+      training_variant: flat_single_ridge/20261220_refine1_5100
       provenance:
         kind: self_trained
         license: Apache-2.0
         training_project: self_train/1.locomotion/2.robust_locomotion/2.go2_blind_rough
-        checkpoint: model_5999.pt
-      sha256: f2fd66b495471dd3c4fa292bfb9d5feed47ac2d9b092494471bf95535d93dfac
+        checkpoint: model_5100.pt
+        checkpoint_sha256: c6143bffacc0de4356fbc62b1ec90927346e6b70dd6f8c19f6c6e342bd16bea0
+      sha256: 42c5a51f8ee754d83bd198aba7212519a86d1dad66a1a93cb9820457e9d8bcb1
     terrain:
       remote_slot: 1
       path: go2_terrain.onnx
@@ -420,10 +420,10 @@ model_manifest:
         weights_path: logs/go2/go2_moe_cts_137k_0.6713/exported/policy.onnx
     navigation:
       remote_slot: 5
-      path: go2_supermimic_rough.onnx
+      path: go2_blind_rough.onnx
     ai_agent:
       remote_slot: 6
-      path: go2_supermimic_rough.onnx
+      path: go2_blind_rough.onnx
     forward_jump:
       remote_slot: 7
       path: go2_forward_jump.onnx
@@ -489,8 +489,8 @@ model_manifest:
       training_path: self_train/2.motions/2.reference_tracking/7.go2_rollover_v6/models/go2_rollover/v6/home_v6_stance_4096_20261119/policy.onnx
     go2_blind_rough.onnx:
       bytes: 758549
-      sha256: f2fd66b495471dd3c4fa292bfb9d5feed47ac2d9b092494471bf95535d93dfac
-      training_path: self_train/1.locomotion/2.robust_locomotion/2.go2_blind_rough/models/go2_blind_rough/v2_terrain_only/2026-10-28_10-56-56_blind_rough_v2_terrain_only/exported/policy.onnx
+      sha256: 42c5a51f8ee754d83bd198aba7212519a86d1dad66a1a93cb9820457e9d8bcb1
+      training_path: self_train/1.locomotion/2.robust_locomotion/2.go2_blind_rough/models/go2_blind_rough/flat_single_ridge/20261220_refine1_5100/policy.onnx
     go2_forward_jump.onnx:
       bytes: 808493
       sha256: 3956b5c7202512744c9ff7feb54a37f56efbb3cdfce7f8b0abd47530e4d8e32b

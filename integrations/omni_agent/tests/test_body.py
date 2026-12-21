@@ -568,7 +568,7 @@ class ActionTests(BodyCase):
 
 class ControlHandoverTests(BodyCase):
     RAW = {"go2_robot": "go2-demo", "ros_domain_id": 1}
-    AI_GAIT = "supermimic_rough"
+    AI_GAIT = "walk"
 
     def fresh_snapshot_before_tick(self):
         self.clock.now += 0.25
@@ -640,7 +640,7 @@ class BV2GaitTests(ActionTests):
 
 
 class SuperMimicGaitTests(BV2GaitTests):
-    """Exercise motion, interrupt and handover on the current Go2 controller."""
+    """Cover older controllers that use SuperMimic in AI mode."""
 
     AI_GAIT = "supermimic_rough"
 

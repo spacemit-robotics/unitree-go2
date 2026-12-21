@@ -8,6 +8,12 @@
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <cmath>
 #include <cerrno>
+#include <charconv>
+#include <cstdlib>
+#include <future>
+#include <pthread.h>
+#include <sched.h>
+#include <system_error>
 #include <functional>
 #include <iomanip>
 #include <limits>
@@ -18,6 +24,38 @@
 
 namespace go2 {
 namespace {
+int integer_environment(const char* name, int default_value, int minimum, int maximum) {
+    const char* value = std::getenv(name);
+    if (value == nullptr)
+        return default_value;
+    const std::string_view text(value);
+    int result = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || result < minimum || result > maximum)
+        throw std::invalid_argument(std::string(name) + " has an invalid value");
+    return result;
+}
+
+void configure_control_thread(int cpu, int priority) {
+    const auto check = [](int result, const char* operation) {
+        if (result != 0)
+            throw std::system_error(result, std::generic_category(), operation);
+    };
+    const auto thread = pthread_self();
+    check(pthread_setname_np(thread, "go2_ctrl"), "naming the Go2 control thread");
+    if (cpu >= 0) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        check(pthread_setaffinity_np(thread, sizeof(mask), &mask), "pinning the Go2 control thread");
+    }
+    if (priority > 0) {
+        const sched_param scheduling{priority};
+        check(pthread_setschedparam(thread, SCHED_RR, &scheduling), "setting Go2 control SCHED_RR");
+    }
+}
+
 const char* mode_display(Mode mode) {
     switch (mode) {
         case Mode::kPassive:
@@ -122,6 +160,11 @@ Node::Node() : rclcpp::Node("go2") {
     if (backend != "mock" && backend != "serial") throw std::invalid_argument("backend must be mock or serial");
     h.backend = backend == "mock" ? Backend::kMock : Backend::kSerial;
     native_uart_debug_ = h.backend == Backend::kSerial && h.board_profile == BoardProfile::kNewBigcore;
+    const auto control_cpu = integer_environment("GO2_CONTROL_CPU", -1, -1, CPU_SETSIZE - 1);
+    const auto control_priority = integer_environment("GO2_CONTROL_RR_PRIORITY", 0, 0, 9);
+    if (h.backend == Backend::kSerial && h.board_profile != BoardProfile::kLegacyUsb) {
+        h.motor_worker_cpu = integer_environment("GO2_MOTOR_CPU", -1, -1, CPU_SETSIZE - 1);
+    }
     h.motor_io_authorized = parameter(*this, "motor_io_authorized", false);
     h.actuation_enabled = parameter(*this, "actuation_enabled", false);
     h.hardware_configuration_verified = parameter(*this, "hardware_configuration_verified", false);
@@ -280,6 +323,7 @@ Node::Node() : rclcpp::Node("go2") {
     velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel_direct", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             try {
                 controller_->set_velocity({static_cast<float>(msg->linear.x), static_cast<float>(msg->linear.y),
                                                 static_cast<float>(msg->angular.z)},
@@ -292,6 +336,7 @@ Node::Node() : rclcpp::Node("go2") {
     web_velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel_web", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if (rc_control_.load() || navigation_mode_.load() || ai_agent_mode_.load()) return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z))
                 return;
@@ -300,6 +345,7 @@ Node::Node() : rclcpp::Node("go2") {
     sbus_slot_sub_ = create_subscription<std_msgs::msg::Int32>(
         "/go2/sbus_slot", 1,
         [this](std_msgs::msg::Int32::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if (msg->data < 0 || msg->data > 18) return;
             const int previous_slot = sbus_slot_.exchange(msg->data);
             sbus_slot_at_ = SteadyClock::now();
@@ -318,6 +364,7 @@ Node::Node() : rclcpp::Node("go2") {
     rc_velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel_rc", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if ((input_source_ == "any" && !rc_control_.load()) ||
                 navigation_mode_.load(std::memory_order_relaxed) || ai_agent_mode_.load(std::memory_order_relaxed))
                 return;
@@ -331,6 +378,7 @@ Node::Node() : rclcpp::Node("go2") {
     navigation_velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if (!navigation_mode_.load(std::memory_order_relaxed)) return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "导航速度指令无效，已忽略");
@@ -342,6 +390,7 @@ Node::Node() : rclcpp::Node("go2") {
     ai_agent_velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel_ai", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if (!ai_agent_mode_.load(std::memory_order_relaxed)) return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "AI智能体速度指令无效，已忽略");
@@ -353,6 +402,7 @@ Node::Node() : rclcpp::Node("go2") {
     const auto mode_callback = [this](const char* source) {
         return [this, source](const std::shared_ptr<unitree_go2::srv::SetMode::Request> request,
             std::shared_ptr<unitree_go2::srv::SetMode::Response> response) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             try {
                 update_input_control(SteadyClock::now());
                 if (request->mode != "passive_direct" && input_source_ != "none" &&
@@ -395,7 +445,7 @@ Node::Node() : rclcpp::Node("go2") {
                     const bool ai_agent_changed =
                         ai_agent_mode_.exchange(ai_agent, std::memory_order_relaxed) != ai_agent;
                     if (navigation_changed || ai_agent_changed) {
-                        // Navigation, AI and manual SuperMimic can switch owners without a policy change.
+                        // Navigation, AI and manual walking can switch owners without a policy change.
                         controller_->set_velocity({}, now);
                         direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
                     }
@@ -422,14 +472,14 @@ Node::Node() : rclcpp::Node("go2") {
         "/go2/calibration",
         [this](const std::shared_ptr<unitree_go2::srv::Calibration::Request> request,
             std::shared_ptr<unitree_go2::srv::Calibration::Response> response) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             try {
                 if (request->operation == "prepare") {
-                    if (calibration_active_.exchange(true))
+                    if (calibration_active_.load())
                         throw std::runtime_error("calibration is already active");
-                    if (controller_->status().mode != Mode::kPassive) {
-                        calibration_active_.store(false);
+                    if (controller_->status().mode != Mode::kPassive)
                         throw std::runtime_error("calibration requires passive mode");
-                    }
+                    calibration_active_.store(true);
                     hardware_->stop();
                     response->accepted = true;
                     response->message = "calibration hardware prepared";
@@ -464,7 +514,6 @@ Node::Node() : rclcpp::Node("go2") {
                 response->accepted = false;
                 response->message = e.what();
                 RCLCPP_WARN(get_logger(), "标定请求失败：%s", e.what());
-                if (request->operation == "prepare") calibration_active_.store(false);
             }
         },
         rmw_qos_profile_services_default, control_group_);
@@ -496,8 +545,6 @@ Node::Node() : rclcpp::Node("go2") {
             RCLCPP_INFO(get_logger(), "白灯：%s", white_light_enabled_ ? "开" : "关");
         });
     light_timer_ = create_wall_timer(std::chrono::milliseconds(100), std::bind(&Node::update_lights, this));
-    control_timer_ =
-        create_wall_timer(std::chrono::milliseconds(1), std::bind(&Node::control_tick, this), control_group_);
     policy_timer_ =
         create_wall_timer(std::chrono::milliseconds(20), std::bind(&Node::policy_tick, this), policy_group_);
     imu_timer_ = create_wall_timer(std::chrono::milliseconds(1), std::bind(&Node::publish_imu, this));
@@ -507,9 +554,73 @@ Node::Node() : rclcpp::Node("go2") {
     last_report_ = SteadyClock::now();
     RCLCPP_INFO(get_logger(), "Go2已启动：后端=%s，初始模式=被动，控制周期=1毫秒，策略周期=20毫秒", backend.c_str());
     if (h.backend == Backend::kMock) RCLCPP_WARN(get_logger(), "当前是模拟后端：不会打开真实电机和IMU串口");
+    start_control_thread(control_cpu, control_priority);
 }
 Node::~Node() {
+    stop_control_thread();
     if (hardware_) hardware_->stop();
+}
+
+void Node::start_control_thread(int cpu, int priority) {
+    std::promise<void> started;
+    auto ready = started.get_future();
+    try {
+        control_thread_ = std::thread([this, cpu, priority, started = std::move(started)]() mutable {
+            try {
+                configure_control_thread(cpu, priority);
+            } catch (...) {
+                started.set_exception(std::current_exception());
+                return;
+            }
+            started.set_value();
+            try {
+                run_control_loop();
+            } catch (const std::exception& error) {
+                RCLCPP_FATAL(get_logger(), "Go2 control thread failed: %s", error.what());
+                rclcpp::shutdown();
+            }
+        });
+        ready.get();
+    } catch (...) {
+        stop_control_thread();
+        hardware_->stop();
+        throw;
+    }
+    RCLCPP_INFO(get_logger(), "Go2 control thread started: period=1ms cpu=%d rr_priority=%d", cpu, priority);
+}
+
+void Node::stop_control_thread() {
+    stop_control_.store(true, std::memory_order_relaxed);
+    if (control_thread_.joinable())
+        control_thread_.join();
+}
+
+void Node::run_control_loop() {
+    constexpr auto period = std::chrono::milliseconds(1);
+    auto next = SteadyClock::now() + period;
+    while (!stop_control_.load(std::memory_order_relaxed) && rclcpp::ok()) {
+        std::this_thread::sleep_until(next);
+        if (stop_control_.load(std::memory_order_relaxed) || !rclcpp::ok())
+            break;
+
+        {
+            // Mode and calibration callbacks can pause a cycle. Do not block
+            // the periodic thread or run a backlog of stale control updates.
+            const std::unique_lock<std::mutex> lock(control_input_mutex_, std::try_to_lock);
+            if (lock.owns_lock())
+                control_tick();
+            else
+                ++control_skipped_input_;
+        }
+
+        next += period;
+        const auto now = SteadyClock::now();
+        if (next <= now) {
+            const auto missed = 1 + (now - next) / period;
+            control_skipped_deadline_ += static_cast<std::uint64_t>(missed);
+            next += missed * period;
+        }
+    }
 }
 
 bool Node::apply_lights() {
@@ -684,14 +795,16 @@ void Node::control_tick() {
         RCLCPP_INFO(get_logger(),
             "调试摘要：遥控器状态见go2_sbus；IMU数据=%s（新鲜=%s）；电机反馈=%s（%zu/12）；"
             "初始启动范围=%s（%zu/12）；电机命令=%s（FOC=%zu/12）；模式=%s；"
-            "策略请求/完成/失败=%lu/%lu/%lu；推理耗时=%.2f毫秒；控制周期均值/最大值=%.3f/%.3f毫秒",
+            "策略请求/完成/失败=%lu/%lu/%lu；推理耗时=%.2f毫秒；控制周期均值/最大值=%.3f/%.3f毫秒；"
+            "跳过周期（超时/输入锁）=%lu/%lu",
             imu_received ? "有" : "无", imu_fresh ? "是" : "否", motor_valid == kNumGo2Motors ? "齐全" : "不全",
             motor_valid, motor_anchored == kNumGo2Motors ? "已通过" : "未通过", motor_anchored,
             foc_commands > 0 ? "已发送" : "未发送", foc_commands, mode_display(status_snapshot.mode),
             static_cast<unsigned long>(debug_policy_requests_.exchange(0, std::memory_order_relaxed)),
             static_cast<unsigned long>(debug_policy_completed_.exchange(0, std::memory_order_relaxed)),
             static_cast<unsigned long>(debug_policy_failed_.exchange(0, std::memory_order_relaxed)), inference_ms_.load(),
-            period_count_ ? period_sum_ms_ / period_count_ : 0.0, period_max_ms_);
+            period_count_ ? period_sum_ms_ / period_count_ : 0.0, period_max_ms_,
+            static_cast<unsigned long>(control_skipped_deadline_), static_cast<unsigned long>(control_skipped_input_));
         if (commands[0].match_rpmsg_scan) {
             for (std::size_t leg = 0; leg < kNumGo2Legs; ++leg) {
                 const auto& rpc = state.motors.leg_timing[leg].rpmsg;
@@ -704,6 +817,7 @@ void Node::control_tick() {
         last_report_ = now;
         period_sum_ms_ = period_max_ms_ = 0;
         period_count_ = 0;
+        control_skipped_deadline_ = control_skipped_input_ = 0;
     }
 }
 void Node::policy_tick() {

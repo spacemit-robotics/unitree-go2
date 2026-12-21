@@ -265,13 +265,13 @@ Mode parse_mode(const std::string &value) {
         return Mode::kCrouch;
     if (value == "stand")
         return Mode::kStand;
-    if (value == "walk")
+    if (value == "walk" || value == "navigation" || value == "ai_agent")
         return Mode::kWalk;
     if (value == "wave")
         return Mode::kWave;
     if (value == "terrain")
         return Mode::kTerrain;
-    if (value == "supermimic_rough" || value == "navigation" || value == "ai_agent")
+    if (value == "supermimic_rough")
         return Mode::kSuperMimicRough;
     if (value == "forward_jump")
         return Mode::kForwardJump;

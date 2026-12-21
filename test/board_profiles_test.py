@@ -16,6 +16,7 @@ from unittest.mock import patch
 import yaml
 from launch import LaunchContext
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
+from launch.utilities import perform_substitutions
 from launch_ros.actions import Node
 from launch_ros.utilities import evaluate_parameters
 
@@ -264,6 +265,28 @@ for board in ("new_smallcore", "new_bigcore"):
             resolve(board_profile=board, **wrong)
     overridden = resolve(board_profile=board, sbus_device="/dev/test-sbus")
     assert overridden[1]["device"] == "/dev/test-sbus"
+
+
+def node_prefixes(**overrides):
+    context = launch_context(**{"sbus": "true", "web": "true", "local_config": str(root / "missing"), **overrides})
+    return [perform_substitutions(context, action.process_description.prefix)
+            for action in m._make_node(context) if isinstance(action, Node)]
+
+
+with patch.dict(os.environ, GO2_AFFINITY_PROFILE="new_smallcore"):
+    assert resolve(board_profile="new_smallcore")[0]["board_profile"] == "new_smallcore"
+    with checks.assertRaisesRegex(RuntimeError, "GO2_AFFINITY_PROFILE"):
+        resolve(board_profile="legacy_usb")
+with patch.dict(os.environ, GO2_WEB_CPUS=""):
+    assert not any(node_prefixes())
+with patch.dict(os.environ, GO2_WEB_CPUS="6,7"):
+    assert node_prefixes() == ["", "", "taskset -c 6,7"]
+    assert not any(node_prefixes(web="false"))
+with patch.dict(os.environ, GO2_WEB_CPUS="6 --all-tasks"):
+    with checks.assertRaisesRegex(RuntimeError, "GO2_WEB_CPUS"):
+        node_prefixes()
+
+
 # The status light follows the selected input, rather than zero Twist messages.
 for sbus, web, source in (("true", "false", "sbus"), ("false", "true", "web"),
                           ("true", "true", "any"), ("false", "false", "none")):
@@ -272,3 +295,66 @@ assert list(resolve(board_profile="new_bigcore")[0]["led_pwm_devices"]) == [
     "d4022400.pwm", "d4020c00.pwm", "d4022800.pwm", "d4022c00.pwm"]
 
 print("PASS board profiles: wiring, IMU, input selection, PWM lights, overrides")
+
+
+# Exercise both service profiles without writing host IRQs or scheduling host threads.
+spec = importlib.util.spec_from_file_location("go2_affinity", root / "config/systemd/affinity.py")
+affinity = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(affinity)
+with tempfile.TemporaryDirectory() as temp:
+    base = Path(temp)
+    affinity.PROC = base / "proc"
+    affinity.SYS = base / "sys"
+    affinity.STATE = base / "previous.json"
+    affinity.RX_CPU = base / "rx_cpu"
+    affinity.RX_CPU.write_text("-1\n")
+    task = affinity.PROC / "123"
+    task.mkdir(parents=True)
+    (task / "comm").write_text("vq0\n")
+    (task / "status").write_text("Kthread:\t0\n")
+    with checks.assertRaises(ValueError):
+        affinity.vq_worker()
+    (task / "status").write_text("Kthread:\t1\n")
+    endpoint = affinity.SYS / "class/rpmsg/rpmsg0"
+    endpoint.mkdir(parents=True)
+    (endpoint / "name").write_text("go2-motor-rl")
+    prop = endpoint.parent / "of_node/mboxes"
+    prop.parent.mkdir()
+    prop.write_bytes(bytes.fromhex("00000001 00000004"))
+    mailbox = affinity.SYS / "firmware/devicetree/base/soc/mailbox4@cac91000"
+    mailbox.mkdir(parents=True)
+    (mailbox / "phandle").write_bytes(bytes.fromhex("00000001"))
+    labels = ["ttyS7", "d4040800.spi", "ttyS8", "ttyS3", "ttyS5", "ttyS6", "cac91000.mailbox4"]
+    (affinity.PROC / "interrupts").write_text("".join(f"{i}: 0 {name}\n" for i, name in enumerate(labels, 1)))
+    for i in range(1, 8):
+        directory = affinity.PROC / "irq" / str(i)
+        directory.mkdir(parents=True)
+        (directory / "smp_affinity_list").write_text("0-7\n")
+        (directory / "effective_affinity_list").symlink_to("smp_affinity_list")
+    config = base / "robot.yaml"
+    for profile, cpu, expected in (("new_bigcore", "7", range(1, 7)), ("new_smallcore", "3", (1, 2, 7))):
+        config.write_text(f"robot:\n  board_profile: {profile}\n")
+        with patch.object(affinity, "os") as sched:
+            sched.environ = {"GO2_CONTROL_CPU": cpu}
+            sched.getenv.return_value = str(config)
+            sched.SCHED_RR = os.SCHED_RR
+            sched.sched_param = os.sched_param
+            sched.sched_getaffinity.side_effect = [{0, 1}, {3}, {3}]
+            sched.sched_getscheduler.side_effect = [os.SCHED_OTHER, os.SCHED_RR, os.SCHED_RR]
+            sched.sched_getparam.side_effect = [os.sched_param(v) for v in (0, 8, 8)]
+            affinity.apply(profile)
+            for i in range(1, 8):
+                path = affinity.PROC / "irq" / str(i) / "smp_affinity_list"
+                assert path.read_text().strip() == (cpu if i in expected else "0-7")
+            if profile == "new_smallcore":
+                sched.sched_setscheduler.assert_called_once_with(123, os.SCHED_RR, os.sched_param(8))
+                assert affinity.RX_CPU.read_text().strip() == "3"
+            else:
+                sched.sched_setaffinity.assert_not_called()
+            affinity.restore()
+            if profile == "new_smallcore":
+                sched.sched_setaffinity.assert_called_with(123, [0, 1])
+                sched.sched_setscheduler.assert_called_with(123, os.SCHED_OTHER, os.sched_param(0))
+            assert affinity.RX_CPU.read_text().strip() == "-1"
+            assert all(p.read_text().strip() == "0-7" for p in affinity.PROC.glob("irq/*/smp_affinity_list"))
+            assert not affinity.STATE.exists()
