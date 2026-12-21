@@ -161,6 +161,21 @@ SDK 应同步 Python 版 `omni-agent` 项目。测试优先使用 `components/om
 迁移前的清单可使用 `application/native/omni_agent`。两处都缺少 `pyproject.toml` 时该项检查失败。
 单独编译或启动普通 Go2 运控不需要安装 Omni Agent。
 
+## 在 K3 上用 colcon 单独重编 Go2 和消息包
+
+完整 SDK 构建由目标配置选择 Agent，无需额外设置。若 SDK 组件已安装到 `output/staging`，可在 SDK 根目录重编两个 ROS 包。先确认已有 `middleware/ros2/mpp_msgs` 源码，以及 `mpp`、`libjpeg-dev` 和 `pkg-config`。
+
+```bash
+source /opt/ros/humble/setup.bash
+GO2_INSTALL_AGENT=ON MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 \
+  colcon build --paths middleware/ros2/mpp_msgs application/ros2/unitree-go2 \
+  --packages-up-to unitree_go2 --merge-install --install-base "$PWD/output/staging" \
+  --build-base output/build/ros2/go2-agent --cmake-force-configure \
+  --cmake-args "-DCMAKE_PREFIX_PATH=$PWD/output/staging"
+```
+
+`colcon` 在运行 CMake 之前读取 `package.xml`。命令前的 `GO2_INSTALL_AGENT=ON` 让它先构建 `mpp_msgs`，再构建带快照的 Go2。仅传 `-DGO2_INSTALL_AGENT=ON` 时，CMake 需要能找到已安装的 `mpp_msgs`。普通 Go2 构建无需该消息包。
+
 ## 单独集成适配器
 
 先由现场操作员确认机器人已趴稳、独立停止手段有效，再安排切换。保留原配置和状态备份。

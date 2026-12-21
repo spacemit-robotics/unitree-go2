@@ -32,6 +32,23 @@ endif()
 option(BUILD_TESTING "Build Go2 tests" OFF)
 include(CTest)
 
+# colcon reads package.xml before CMake. For SDK and direct CMake builds,
+# mirror the selection before rosidl first evaluates the same manifest.
+option(GO2_INSTALL_AGENT "Install the Omni Agent integration in a native SDK prefix" OFF)
+if(DEFINED ENV{BUILD_TARGET_FILE} AND EXISTS "$ENV{BUILD_TARGET_FILE}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "$ENV{BUILD_TARGET_FILE}")
+  execute_process(COMMAND jq -r
+    [[.enabled_package_options["application/ros2/unitree-go2"].enabled_integrations // [] | index("omni_agent") != null]]
+    "$ENV{BUILD_TARGET_FILE}" OUTPUT_VARIABLE go2_agent_selected
+    OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE go2_target_status)
+  if(NOT go2_target_status EQUAL 0)
+    message(FATAL_ERROR "Cannot read Go2 target options")
+  endif()
+endif()
+if(GO2_INSTALL_AGENT OR go2_agent_selected)
+  set(ENV{GO2_INSTALL_AGENT} ON)
+endif()
+
 rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/SetMode.srv"
   "srv/Calibration.srv")
@@ -63,19 +80,7 @@ install(DIRECTORY clients/web DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY docs DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY policy DESTINATION share/${PROJECT_NAME} OPTIONAL
         FILES_MATCHING PATTERN "*.onnx")
-# Only the complete robot target ships the optional agent. The existing ROS launch stays unchanged.
-option(GO2_INSTALL_AGENT "Install the Omni Agent integration in a native SDK prefix" OFF)
-if(DEFINED ENV{BUILD_TARGET_FILE} AND EXISTS "$ENV{BUILD_TARGET_FILE}")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "$ENV{BUILD_TARGET_FILE}")
-  execute_process(COMMAND jq -r
-    [[.enabled_package_options["application/ros2/unitree-go2"].enabled_integrations // [] | index("omni_agent") != null]]
-    "$ENV{BUILD_TARGET_FILE}" OUTPUT_VARIABLE go2_agent_selected
-    OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE go2_target_status)
-  if(NOT go2_target_status EQUAL 0)
-    message(FATAL_ERROR "Cannot read Go2 target options")
-  endif()
-endif()
-if(GO2_INSTALL_AGENT OR go2_agent_selected)
+if("$ENV{GO2_INSTALL_AGENT}" STREQUAL "ON")
   include(integrations/omni_agent/install.cmake)
 endif()
 install(PROGRAMS scripts/web_teleop_server.py scripts/go2_network.py
@@ -97,6 +102,8 @@ if(BUILD_TESTING)
   add_test(NAME go2_sbus_event COMMAND sbus_event_test)
   set_tests_properties(go2_sbus_event PROPERTIES TIMEOUT 15 ENVIRONMENT "ROS_DOMAIN_ID=197;ROS_LOCALHOST_ONLY=1")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  add_test(NAME go2_agent_dependencies COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/agent_dependencies_test.py)
   add_test(NAME go2_web_teleop COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/web_teleop_test.py)
   set_tests_properties(go2_web_teleop PROPERTIES TIMEOUT 15)
