@@ -265,8 +265,8 @@ class SkillRunner:
         if not service.ownership.owned:
             # Any foreign transition, including the operator re-selecting ai_agent (new session).
             return self._finish(record, service, 'failed', 'ownership_lost', go2)
-        if record['epoch'] != service.epoch:
-            return self._finish(record, service, 'failed', 'epoch_changed', go2)
+        if end := service.epoch_end(record['epoch']):
+            return self._finish(record, service, *end, go2)
         returning = record['phase'] == 'returning'
         if service.ownership.expectation.request != ('stand' if returning else self.skill.go2_mode):
             return self._finish(record, service, 'failed', 'preempted', go2)

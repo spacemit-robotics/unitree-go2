@@ -102,6 +102,7 @@ class Body:
         self.boot = secrets.token_hex(4)
         self._n = itertools.count(1)
         self.epoch = f"{self.boot}.0"
+        self._stopped_epoch: tuple[str, str] | None = None
         self.latch = Latch(config.latch_file)
         self.ownership = Ownership(config.go2_status_max_age_s, expected_domain=config.ros_domain_id,
                                    expected_robot=config.go2_robot, local_domain=getattr(link, "ros_domain_id", None))
@@ -131,10 +132,26 @@ class Body:
 
     # ---- epoch、状态 ----
 
-    def new_epoch(self) -> str:
+    def new_epoch(self, *, stop_code: str | None = None) -> str:
         """不拿锁：停止要立即作废 epoch。"""
+        # 节拍可能在换代后、abort_all 拿到动作锁前结束动作。先记下被撤销的 epoch 和原因。
+        if stop_code is None:
+            self._stopped_epoch = None
+        elif self._stopped_epoch is None:  # 重复停止保留首次撤销的原因
+            self._stopped_epoch = (self.epoch, stop_code)
         self.epoch = f"{self.boot}.{next(self._n)}"
         return self.epoch
+
+    def _stop_code(self, epoch: str) -> str | None:
+        stopped = self._stopped_epoch
+        return stopped[1] if stopped is not None and stopped[0] == epoch else None
+
+    def epoch_end(self, epoch: str) -> tuple[str, str] | None:
+        """动作所属 epoch 失效时，返回应上报的 (state, code)。"""
+        if epoch == self.epoch:
+            return None
+        code = self._stop_code(epoch)
+        return ("canceled", code) if code is not None else ("failed", "epoch_changed")
 
     def capabilities(self) -> list[dict[str, Any]]:
         """不拿锁（hello 在信封的线程里读）。描述符是 None 的不提供（导航还没给出地名表）。"""
@@ -627,7 +644,7 @@ class Body:
         self.disarm("停止")   # 停止过后不留着布防：解锁以后要再布防一次
         with self.lock:
             for r in self.active():
-                self.runners[r["capability_id"]].abort(r, code, self)
+                self.runners[r["capability_id"]].abort(r, self._stop_code(r["epoch"]) or code, self)
 
     def safe_stop(self) -> str:
         """Go2 的本体安全停止：零速后站立，不直接趴下。返回失败原因，成功是空串。

@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from go2_runtime.app import build, build_camera
 from go2_runtime.body import Body
@@ -99,6 +100,16 @@ class ServerCase(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(self.body.navigation.close)
         self.brain = await Client.open(config.socket)
         self.addCleanup(self.brain.close)
+
+    def tick_before_abort(self):
+        """固定竞态顺序：stop 已换掉 epoch，节拍先于取消线程拿到动作锁。"""
+        abort = self.body.abort_all
+
+        def tick_then_abort(code):
+            self.body.tick()
+            abort(code)
+
+        self.enterContext(patch.object(self.body, "abort_all", tick_then_abort))
 
 
 class ServerTest(ServerCase):
@@ -220,6 +231,31 @@ class ServerTest(ServerCase):
         self.assertEqual(r["code"], "stop_latched")
         self.assertEqual(await operator(self.raw["operator_socket"], "unlock"), {"ok": True, "message": "已解锁"})
         self.assertFalse(json.loads((self.dir / "state" / "latch.json").read_text())["latched"])
+
+    async def test_stop_during_motion_tick(self):
+        await self.start()
+        epoch = await self.walk()
+        self.tick_before_abort()
+        reply = await self.brain.cmd("stop", {"reason": "operator"})
+        self.assertTrue(reply["data"]["stopped"])
+        self.assertTrue(reply["data"]["latched"])
+        self.assertFalse(self.body.gate.open)
+        self.assertFalse(self.body.output.moving())
+        end = (await self.brain.wait_event(lambda e: e.get("name") == "action.end"))["data"]
+        self.assertEqual((end["state"], end["code"], end["halted"]), ("canceled", "stop", True))
+        self.assertEqual(self.body.get("w")["code"], "stop")
+        late = await self.brain.cmd("action.submit", {"action_key": "late", "capability_id": "sit", "epoch": epoch})
+        self.assertEqual(late["code"], "stop_latched")
+
+    async def test_stop_during_skill_tick(self):
+        await self.start()
+        epoch = (await self.brain.cmd("lease.acquire"))["data"]["epoch"]
+        reply = await self.brain.cmd("action.submit", {"action_key": "s", "capability_id": "sit", "epoch": epoch})
+        self.assertTrue(reply["ok"], reply)
+        self.tick_before_abort()
+        await self.brain.cmd("stop", {"reason": "operator"})
+        end = (await self.brain.wait_event(lambda e: e.get("name") == "action.end"))["data"]
+        self.assertEqual((end["state"], end["code"]), ("canceled", "stop"))
 
     async def test_stalled_storage_does_not_hold_up_the_stop(self):
         await self.start()

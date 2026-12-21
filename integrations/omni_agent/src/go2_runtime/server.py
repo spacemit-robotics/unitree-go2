@@ -242,7 +242,7 @@ class Server:
         body, failures = self.body, []
         # 立即生效的几步：不拿动作路径的锁（S-4）
         body.latch.trip(reason)
-        body.new_epoch()
+        body.new_epoch(stop_code=code)
         body.holder = None
         body.gate.close("stop_latched")
         persist = self._worker(body.latch.persist)
