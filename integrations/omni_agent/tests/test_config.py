@@ -85,12 +85,12 @@ class ConfigTest(unittest.TestCase):
         c = parse({"socket": "s", "state_dir": "/var/lib/omni-agent/go2",
                    "navigation": {"backend": "pct", "map": "demo_office_map", "tolerance_m": 0.6}})
         n = c.navigation
-        self.assertEqual((n.backend, n.map, n.topics.velocity, n.topics.goal), ("pct", "demo_office_map",
-                                                                                 "/cmd_vel", "/move_base_simple/goal"))
+        self.assertEqual((n.backend, n.map), ("pct", "demo_office_map"))
+        self.assertEqual((n.topics.velocity, n.topics.goal), ("/navigation/cmd_vel", "/move_base_simple/goal"))
         self.assertEqual(str(c.places_file), "/var/lib/omni-agent/go2/places.json", "地名表默认在 state_dir")
         moved = parse({"socket": "s", "topics": {"ai_agent_velocity": "/cmd_vel_brain"},
                        "navigation": {"backend": "pct", "map": "m", "topics": {"velocity": "/cmd_vel_nav"}}})
-        self.assertEqual(moved.navigation.topics.velocity, "/cmd_vel_nav", "导航组透传 cmd_vel_topic 以后改这里")
+        self.assertEqual(moved.navigation.topics.velocity, "/cmd_vel_nav")
 
     def test_site_fields(self):
         c = parse({"socket": "s", "ros_domain_id": 1, "go2_robot": "go2-demo", "limits": {"linear_m_s": 0.3},

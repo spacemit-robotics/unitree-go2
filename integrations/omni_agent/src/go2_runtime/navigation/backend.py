@@ -8,7 +8,7 @@
   safety/output.py 发到 /cmd_vel_ai；锁存、闸门关、epoch 变、命令过期（`Step.stamp` 早于 0.3 s）、非有限值都出零，
   其余按本体限幅裁剪。后端不能拿 go2 的 link，不能往 /cmd_vel_ai、/cmd_vel 发布，不能调 /go2/set_mode
   （tests/test_architecture.py 查调用和 import）。
-- PCT 已在 /cmd_vel 发布。只在 Go2 已明确交接给 AI、导航档关闭时经闸门转发。其他输入的边界见 README。
+- PCT/SCAN 的速度默认来自 /navigation/cmd_vel。只在 Go2 已明确交接给 AI、导航档关闭时经闸门转发。
 - 收到其他来源的目标时（例如 RViz），停止转发速度，`step()` 报 foreign_goal，本次动作结束。
   只能取消本次已确认的目标，不能覆盖其他程序的路线。
 - 逐条直通（可选）：对方的控制器发得比节拍快的（pct 100 Hz，节拍 20 Hz），适配器实现 `relay_to(sink)`。runtime 给的
