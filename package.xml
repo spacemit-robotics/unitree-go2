@@ -14,7 +14,9 @@
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
-  <depend condition="$GO2_INSTALL_AGENT == 'ON'">mpp_msgs</depend>
+  <!-- Keep this private to left_snapshot. The SDK scans generic depend tags for native builds. -->
+  <build_depend condition="$GO2_INSTALL_AGENT == 'ON'">mpp_msgs</build_depend>
+  <exec_depend condition="$GO2_INSTALL_AGENT == 'ON'">mpp_msgs</exec_depend>
   <depend>nlohmann_json</depend>
   <depend>sensor_msgs</depend>
   <depend>rl</depend>
