@@ -23,6 +23,16 @@ tests:
       # The application regression opens a simulated SBUS UART. Select its
       # drivers even when the CI package build did not specify a target.
       lunch "${CI_BUILD_TARGET:-k3-com260-unitree-go2}"
+      # Exercise the dependency scanner used by a full SDK build before colcon.
+      (
+          source build/common.sh
+          deps=$(read_package_deps application/ros2/unitree-go2)
+          mpp_key=$(get_pkg_key_by_package_name mpp_msgs)
+          if grep -Fxq "${mpp_key:-mpp_msgs}" <<< "$deps"; then
+              echo "The SDK incorrectly selected mpp_msgs for the native build" >&2
+              exit 1
+          fi
+      )
       # Reach the model archive directly instead of inheriting an outbound proxy.
       NO_PROXY="${NO_PROXY:+${NO_PROXY},}archive.spacemit.com" \
       no_proxy="${no_proxy:+${no_proxy},}archive.spacemit.com" \
