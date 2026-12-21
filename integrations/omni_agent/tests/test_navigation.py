@@ -1184,6 +1184,7 @@ class NavServerTest(ServerCase):
 
     async def test_lease_expiry_while_navigating_stops_and_latches(self):
         await self.start_nav(lease_ttl_s=2)
+        self.tick_before_abort()
         await self.navigate()                 # 大脑卡死：连接还在，不续租
         end = await self.brain.wait_event(lambda e: e.get("name") == "action.end", timeout=5)
         self.assertEqual((end["data"]["state"], end["data"]["code"], end["data"]["halted"]),

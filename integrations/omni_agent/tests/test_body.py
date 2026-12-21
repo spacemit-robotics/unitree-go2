@@ -173,6 +173,29 @@ class LeaseTests(BodyCase):
         self.assertNotEqual(self.body.epoch, epoch)
         self.assertEqual(self.stops, [])
 
+    def test_unexpected_epoch_change_still_fails(self):
+        self.submit("move_relative", direction="forward", distance_m=3.0)
+        self.advance(0.5)
+        self.body.new_epoch()
+        self.advance(0.1)
+        end, = self.ends()
+        self.assertEqual((end["state"], end["code"], end["halted"]), ("failed", "epoch_changed", True))
+
+    def test_repeated_stop_does_not_replace_the_first_reason_or_affect_the_next_lease(self):
+        self.submit("rotate_relative", direction="clockwise", angle_deg=90)
+        self.body.release(self.brain, self.body.epoch)
+        self.body.new_epoch(stop_code="lease_expired")
+        self.body.new_epoch(stop_code="stop")
+        self.body.abort_all("stop")
+        self.assertEqual(self.body.get("a1")["code"], "lease_expired")
+
+        self.body.latch.clear()
+        self.submit("rotate_relative", key="a2", direction="clockwise", angle_deg=90)
+        self.body.latch.trip("operator")
+        self.body.new_epoch(stop_code="stop")
+        self.body.tick()
+        self.assertEqual(self.body.get("a2")["code"], "stop")
+
     def test_expiry_while_moving_closes_the_gate_and_asks_for_a_stop(self):
         self.submit("move_relative", direction="forward", distance_m=3.0)
         self.advance(1.0)

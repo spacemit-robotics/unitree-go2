@@ -184,8 +184,8 @@ class VelocityRunner:
         if not ownership.owned or ownership.expectation.request != 'ai_agent':
             self.finish(record, service, "failed", "ownership_lost", now)
             return False
-        if record['epoch'] != service.epoch:
-            self.finish(record, service, "failed", "epoch_changed", now)
+        if end := service.epoch_end(record['epoch']):
+            self.finish(record, service, *end, now)
             return False
         if record['phase'] != 'entering' and not ownership.drives(go2):
             # Still ours but no longer walking (e.g. the controller's stale-feedback hold drops walk to stand).

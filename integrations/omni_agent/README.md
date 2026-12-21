@@ -1,5 +1,7 @@
 # 在 Go2 上接入 Omni Agent
 
+安装、语音控制和地点标定见 [Omni Agent 使用指南](../../docs/omni-agent.md)。
+
 这个目录提供一个独立的 Python 进程，把 Omni Agent 的 `body/1` 请求转为 Go2 的 ROS 2 操作。
 普通运控目标及原有 `go2.service` 不启动此进程。完整目标在 SDK 中安装适配器及配套工具。
 
