@@ -14,6 +14,7 @@
   <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
+  <depend condition="$GO2_INSTALL_AGENT == 'ON'">mpp_msgs</depend>
   <depend>nlohmann_json</depend>
   <depend>sensor_msgs</depend>
   <depend>rl</depend>
@@ -37,6 +38,12 @@
   <export>
     <build_type>ament_cmake</build_type>
     <system_depend>nlohmann-json3-dev</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">pkg-config</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">libjpeg-dev</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">mpp</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">python3-yaml</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-rclpy</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-nav-msgs</system_depend>
   </export>
   <exec_depend>python3-yaml</exec_depend>
 </package>

@@ -1,0 +1,3 @@
+{"socket": "run/body.sock", "operator_socket": "run/op.sock", "state_dir": "run/state",
+ "navigation": {"backend": "fake", "places": [{"name": "门口", "x": 1.0, "y": 0.0}, {"name": "厨房", "x": 1.0, "y": 1.0}]},
+ "camera": {"backend": "fake", "frames_dir": "run/frames"}}

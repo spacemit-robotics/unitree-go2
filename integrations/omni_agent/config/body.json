@@ -1,0 +1,28 @@
+{
+  "robot_id": "go2",
+  "go2_robot": "REPLACE_WITH_ROBOT",
+  "ros_domain_id": null,
+  "socket": "/run/unitree-go2-agent/body.sock",
+  "socket_group": "unitree-go2-agent",
+  "operator_socket": "/run/unitree-go2-agent/operator.sock",
+  "state_dir": "/var/lib/unitree-go2-agent",
+  "navigation": {
+    "backend": "pct",
+    "map": "REPLACE_WITH_MAP",
+    "face_on_arrival": ["会议室A", "会议室B", "会议室C", "会议室D"]
+  },
+  "camera": {
+    "backend": "snapshot",
+    "service": "/go2_runtime/camera/snapshot",
+    "frames_dir": "/run/unitree-go2-agent/frames"
+  },
+  "skills_off": {
+    "heart": "当前运控不支持比心",
+    "forward_jump": "带相机时不开放跳跃",
+    "handstand": "当前运控不支持直立",
+    "leggedstand": "当前运控不支持倒立",
+    "backflip": "当前运控不支持空翻",
+    "forward_flip": "当前运控不支持空翻",
+    "right_flip": "当前运控不支持空翻"
+  }
+}

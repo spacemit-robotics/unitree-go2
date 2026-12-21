@@ -1,0 +1,82 @@
+# 由 Omni Agent 读取。先核实遥控能独立停止、语音前端允许 omni-agent 取得控制角色。
+stop_sources = ["remote"]
+
+[robot]
+name = "小进"
+body = "四足机器狗，长约 70 厘米"
+wake_word = "小进小进"
+persona = "用中文简短回答。只使用本体报告可用的动作和地名。没有收到图像、动作结果或通知回执时，说明哪些事情还不能确认。"
+
+[runtime]
+socket = "/run/unitree-go2-agent/body.sock"
+group = "unitree-go2-agent"
+
+[plugins.voice]
+provider = "voicekit"
+socket = "/run/voicekit/voice.sock"
+group = "voicekit"
+
+[plugins.judge]
+provider = "intent"
+model_dir = "/opt/unitree-go2-agent/models/laya-go2-pilot-q-v1"
+model_id = "laya-go2-pilot-q-v1"
+engine = "laya"
+threads = 2
+pad_multiple = 16
+
+[core.limits]
+stall_after_s = 3.0
+
+[core.vision]
+default_view = "front"
+look_near_m = 1.0
+
+[core.fast]
+beyond = ["跳", "舞", "空翻", "跟头", "筋斗", "翻滚", "打滚", "倒立", "直立", "比心", "比个心", "握手", "作揖"]
+
+[core.fast.judge_labels]
+"stop" = "停下"
+"none" = "以上都不是"
+"body:move_relative" = "往前走"
+"body:rotate_relative" = "原地转身"
+"body:stand" = "站起来"
+"body:sit" = "坐下"
+"body:lie_down" = "趴下"
+"body:wave" = "打招呼"
+
+[core.fast.misheard]
+"好下" = "趴下"
+"爬下" = "趴下"
+
+# 按本机支持图像输入的模型填写，LLM_API_KEY 单独放在 secrets.env。
+[planner.model]
+base_url = "http://127.0.0.1:8000/v1"
+model = "REPLACE_WITH_VISION_MODEL"
+context_window = 32768
+vision = true
+
+[planner.context]
+# 保留四个示例地点的照片。部署时按地图调整路线，并同步 body.json 的 face_on_arrival。
+keep_frames = 4
+
+[[planner.skills]]
+name = "找会议室"
+when = "用户要找空会议室、找地方开会，或询问哪间会议室没人。"
+steps = """
+1. 依次去会议室A、会议室B、会议室C、会议室D。每次只 propose 一步 navigate_place，写 look: true。
+   只用已经标定的地点。到达后本体会转到标定朝向，系统会随动作结果返回画面，不需要另外转身。
+2. 看清里面有人就记为占用。会议室门关着时按占用处理，说明依据。
+   清楚看到空房间才说空闲。到达但没有画面时用 query kind=eyes 补看一次。无法判断或没到达就记为未知。
+3. 每次简短说明结果和下一站，找到空房也要走完。被叫停、接管或有安全阻塞时停止，不能自行重试。
+4. 任务挂起期间，如果用户明确让你继续，或只补充汇报要求并要求继续，调用 done，设置 resume: true，
+   不重新 propose 已完成的步骤。用户要求取消或停止时不得续做。
+5. 看完留在最后一站，调用 done，分别汇报空闲、占用和无法确认的地点。
+"""
+
+[[planner.skills]]
+name = "远程通知"
+when = "用户要求将结果远程发送给他。"
+steps = """
+现场尚未接入发送服务。直接说明无法远程发送，在本次对话中汇报结果，不能声称已发送。
+如果用户明确要求继续已挂起的找会议室任务，调用 done 时写 resume: true，不重复已完成的步骤。
+"""
