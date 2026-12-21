@@ -161,6 +161,8 @@ ls -l /dev/serial/by-id/ /dev/serial/by-path/
 
 ### 3.1 按需组合下载 SDK
 
+需要语音控制时，请改用 [Omni Agent 整机目标](omni-agent.md#首次安装)。本机标定仍按第 4 节操作。
+
 两种硬件方案共用以下下载和构建流程。命令在 K3 板端以 root 执行，SDK 位于 `/root/spacemit_robot`。镜像和基础环境参考 [构建编译](https://github.com/spacemit-com/docs-ros/blob/main/zh/k3/02-快速入门/2.3-构建编译.md)。使用普通用户时，替换工作目录，需要管理系统配置和服务时使用 `sudo`。
 
 安装下载工具，首次使用 Git 时将姓名和邮箱替换为自己的信息：
@@ -585,6 +587,7 @@ B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
 | 低 | 中 | 招手 |
 | 低 | 高 | 坐下 |
 | 中 | 低 | 网页控制，无需按 C |
+| 中 | 高 | [AI 档，交给 Omni Agent 控制](omni-agent.md#交接控制权) |
 | 高 | 低 | 前跳 |
 | 高 | 高 | 平地行走 |
 

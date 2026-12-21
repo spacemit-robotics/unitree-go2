@@ -4,7 +4,9 @@
 物料清单、接线、SDK 下载和完整配置与标定流程见 [使用说明](docs/usage.md)。
 小核模式需预装匹配的 G2MR v2 电机服务固件，模型推理仍在 Linux 大核运行。
 
-需要通过 Omni Agent 进行语音或文字交互时，参见[可选的 Go2 适配器](integrations/omni_agent/README.md)。默认启动流程不会运行它。
+**语音控制请看 [Omni Agent 使用指南](docs/omni-agent.md)**。下方的普通运控流程不会启动 Agent。
+
+[日常启动](docs/omni-agent.md#日常启动) · [配置大模型 API](docs/omni-agent.md#接入大模型) · [地点标定与导航](docs/omni-agent.md#标定地点和语音导航) · [开发者接入](integrations/omni_agent/README.md)
 
 ## 直接运行
 
@@ -142,6 +144,7 @@ B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
 | 低 | 中 | 招手 |
 | 低 | 高 | 坐下 |
 | 中 | 低 | 网页控制，无需按 C |
+| 中 | 高 | [AI 档，交给 Omni Agent 控制](docs/omni-agent.md#交接控制权) |
 | 高 | 低 | 前跳 |
 | 高 | 高 | 平地行走 |
 
@@ -178,6 +181,8 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 或 `passive_direct`（紧急制动），即可执行对应操作。
 
 ## 首次准备
+
+要使用语音控制，请按 [Agent 首次安装](docs/omni-agent.md#首次安装) 选择整机目标。以下命令仅构建普通运控。
 
 应用放在 SDK 的 `application/ros2/unitree-go2`。在 K3 上下载模型并构建：
 

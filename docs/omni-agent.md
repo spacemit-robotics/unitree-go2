@@ -1,0 +1,164 @@
+# Go2 语音控制指南
+
+[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
+
+| 想做什么 | 需要准备 |
+| --- | --- |
+| 唤醒、前进、转向、坐下 | K3 本地语音，免 API 密钥 |
+| 对话、多步任务 | 大模型 API |
+| 标记地点 | 外部 PCT 定位和地图，免 API 密钥 |
+| 说“去前台” | 大模型 API、PCT 导航和已标地点。无需相机 |
+
+> **先确认遥控器能独立制动。** 在空旷平地操作，保持遥控器在线。按默认 [SBUS 映射](usage.md#55-遥控器)，紧急时将 H 置高并按 D。不要依赖语音或停止服务来紧急制动。
+
+## 首次安装
+
+在联网的 K3（Bianbu）上准备麦克风、扬声器、遥控器，以及 Git、repo、Python 3.11+、ROS 2 Humble 和 [Go2 软件依赖](usage.md#32-软件依赖)。整机目标还需要 `spacemit-onnxruntime` ≥ 2.0.8、`mpp`、`libjpeg-dev` 和 `pkg-config`。
+
+在空目录中用 Bash 编译。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。
+
+```bash
+mkdir -p ~/spacemit_robot
+cd ~/spacemit_robot
+repo init -u https://github.com/spacemit-robotics/manifest.git -b main -g go2-agent
+repo sync -j4
+source build/envsetup.sh
+lunch k3-com260-unitree-go2-agent
+m -j2
+```
+
+先完成[本机配置与关节标定](usage.md#4-本机配置与标定)，核对 `/etc/unitree-go2/robot.yaml` 中的机器人 ID 和 ROS 域。首次安装建议先用本地语音，后续可改配置接入模型和导航。
+
+```bash
+cd ~/spacemit_robot
+sudo output/rootfs/bin/go2-agent install --fast-only
+cd /opt/unitree-go2-agent
+sudo bin/go2-agent check --prepare-audio
+```
+
+已安装的设备跳过 `install`。安装会保留已有配置，不启动服务。首次检查会下载并加载语音模型，请等命令成功结束。[完整安装与离线准备](../integrations/omni_agent/README.md#从-robotics-sdk-安装)
+
+## 日常启动
+
+**运控**。启动前摆好 [Pose A](usage.md#43-启动姿态-pose-a)，摇杆、G、H 回中，关闭 AI 和导航档。运控自启时需在上电前摆好。仅在确认运控未运行时执行以下命令，并保持终端打开。
+
+```bash
+cd ~/spacemit_robot
+sudo bash application/ros2/unitree-go2/scripts/start-go2.sh
+```
+
+**交互服务**。关节检查通过后另开终端。若 `bin/go2-agent status` 显示服务已运行，跳过 `start`。避免同时运行独立的 VoiceKit 或 Omni Agent。
+
+```bash
+cd /opt/unitree-go2-agent
+sudo bin/go2-agent start
+bin/go2-agent status
+```
+
+`voice`、`judge`、`body`、`core` 应为 `active`。仅配置大模型后才需要 `planner active`。
+
+## 验证语音
+
+保持静止，遥控器持有控制权，首次试用保留停止锁存。说“小进小进”，听见“我在”后说“退下”，应听见“好的”。**“退下”只结束对话。要请求停止动作，请说“停下”或“别动”。**
+
+## 交接控制权
+
+清空行走路径，确认没有其他程序发运动指令。用遥控器让机器狗站稳，摇杆、G、H 回中。
+
+```bash
+cd /opt/unitree-go2-agent/share/unitree_go2/omni_agent
+sudo ./run.sh ctl status
+```
+
+1. 确认实际静止，`stopped`、`ready` 为 `true`，`issues` 为空。
+2. 若 `latch.latched` 为 `true`，查明并排除原因、确认遥控可停后，现场操作员才可执行 `sudo ./run.sh ctl unlock`。
+3. 选 **AI 档（第 6 档）**。B 暗、F 中、E 高、H 中，按 C 确认。保持导航档关闭，导航档会绕过 Agent 的停止锁存。
+4. 再查 `ctl status`。确认 `latch.latched` 为 `false`，`owned`、`ready`、`motion_ready` 均为 `true`，`blockers` 为空。
+
+唤醒后说“往前走半米”，停稳后再试“左转三十度”“坐下”或“站起来”。横移距离为估算值，“往左挪一点”默认移动 **1 米**，建议说清“向左平移半米”。
+
+## 结束使用
+
+遥控接管并停稳，确认 `ctl status` 显示 `owned` 为 `false`，再停止交互服务。
+
+```bash
+cd /opt/unitree-go2-agent
+sudo bin/go2-agent stop
+```
+
+运控仍在运行。手动启动的运控，先让机器狗蹲下，再回原终端按 `Ctrl+C`。验证手动启停后，可用 `sudo bin/go2-agent enable` 开启交互服务自启，`sudo bin/go2-agent disable` 取消，下次开机生效。
+
+## 接入大模型
+
+先[停止交互服务](#结束使用)。在 `/etc/omni-agent/robot.toml` 添加或修改以下段落，填入兼容 OpenAI Chat Completions、支持流式输出和工具调用的服务参数。
+
+```toml
+[planner.model]
+base_url = "http://127.0.0.1:8000/v1"
+model = "your-model-name"
+context_window = 32768
+vision = false
+```
+
+`127.0.0.1` 指 K3 本机，程序会自动追加 `/chat/completions`。云端请用 HTTPS，确认允许发送对话和地名。看图还需图像模型、`vision = true` 和[快照服务](../integrations/omni_agent/README.md#验证快照)。
+
+在下面打开的编辑器中填写 `LLM_API_KEY=实际密钥`，密钥不能为空。不要把密钥写进 TOML 或命令历史。
+
+```bash
+sudo touch /etc/omni-agent/secrets.env
+sudo chown root:root /etc/omni-agent/secrets.env
+sudo chmod 600 /etc/omni-agent/secrets.env
+sudoedit /etc/omni-agent/secrets.env
+```
+
+`--probe-planner` 会发送一条测试消息，可能计费。通过后按[日常启动](#日常启动)启动交互服务，保持遥控器控制，唤醒后问“你叫什么名字”。
+
+```bash
+cd /opt/unitree-go2-agent
+sudo bin/go2-agent check --probe-planner
+```
+
+## 标定地点和语音导航
+
+整机目标只提供导航适配器。需另行加载地图、启动 PCT 定位和规划，核对 [ROS 域和话题](../integrations/omni_agent/README.md#对齐现场接口)。
+
+[停止交互服务](#结束使用)后，只修改 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成已加载的地图名。只有列入 `face_on_arrival` 的地点，到达后才会转向标定时的朝向。
+
+```json
+{
+  "navigation": {
+    "backend": "pct",
+    "map": "office-1f",
+    "face_on_arrival": ["前台"]
+  }
+}
+```
+
+在 `/opt/unitree-go2-agent` 执行 `sudo bin/go2-agent check`，通过后[启动服务](#日常启动)。标定时保留遥控权，无需解锁或切 AI 档。
+
+```bash
+cd /opt/unitree-go2-agent/share/unitree_go2/omni_agent
+sudo ./run.sh ctl place list
+```
+
+确认地图正确、定位为 `LOCALIZED`、位姿持续更新且可信。用遥控器带狗到每个地点，朝向目标方向，停稳至少 2 秒后分别标记。
+
+| 操作 | 命令 |
+| --- | --- |
+| 在起点标记 | `sudo ./run.sh ctl place add 起点` |
+| 到前台后标记 | `sudo ./run.sh ctl place add 前台` |
+| 核对坐标、朝向和直线距离 | `sudo ./run.sh ctl place list` |
+| 删除前台（按需） | `sudo ./run.sh ctl place rm 前台` |
+
+同名重标会覆盖旧位置。地名保存在 `/var/lib/unitree-go2-agent/places.json`，修改后无需重启。换地图时先备份，使用独立地名表重新标定。
+
+**试走**。配好[大模型 API](#接入大模型)，遥控回到起点附近，确认路线空旷、定位稳定、旧目标已清除且没有其他程序发目标。按[交接控制权](#交接控制权)切到 AI 档，唤醒后说“去前台”。到达并停稳后，可再次唤醒说“去起点”。
+
+## 常见问题
+
+| 现象 | 先检查 |
+| --- | --- |
+| 启动失败 | `sudo journalctl -u go2-agent-preflight.service -b -n 60` |
+| 唤醒无声或不回应 | 检查 `/etc/voicekit/voicekit.json` 的声卡、`audio.wake_ack` 和 `omni-agent` 的 `controller` 授权 |
+| 能说话但不动 | 查看 `ctl status` 的 `issues`、`blockers` 和锁存原因，不要反复解锁 |
+| 能走但不能去前台 | 依次检查 `planner`、`ctl place list`、PCT 路线服务和 AI 档 |
