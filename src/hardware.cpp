@@ -25,6 +25,7 @@
 #include <sched.h>
 #include <shared_mutex>
 #include <stdexcept>
+#include <system_error>
 #include <string>
 
 namespace {
@@ -320,7 +321,7 @@ namespace go2 {
 class MotorBank {
     public:
     explicit MotorBank(std::array<LegConfig, kNumGo2Legs> configs, bool command_watchdog = false,
-        bool native_uart = false);
+        bool native_uart = false, int worker_cpu = -1);
     MotorBank(const MotorBank &) = delete;
     MotorBank &operator=(const MotorBank &) = delete;
     ~MotorBank();
@@ -342,6 +343,7 @@ class MotorBank {
     std::atomic_bool running_{false};
     bool command_watchdog_{false};
     bool native_uart_{false};
+    int worker_cpu_{-1};
     std::atomic<std::int64_t> last_command_ns_{0};
     // Before the first FOC command, every motor is held in BRAKE at the
     // configured Pose A. A transient serial failure is therefore recoverable by
@@ -937,8 +939,12 @@ struct MotorBank::LegRuntime {
     std::thread thread;
 };
 
-MotorBank::MotorBank(std::array<LegConfig, kNumGo2Legs> configs, bool command_watchdog, bool native_uart)
-    : configs_(std::move(configs)), command_watchdog_(command_watchdog), native_uart_(native_uart) {
+MotorBank::MotorBank(std::array<LegConfig, kNumGo2Legs> configs, bool command_watchdog,
+    bool native_uart, int worker_cpu)
+    : configs_(std::move(configs)), command_watchdog_(command_watchdog), native_uart_(native_uart),
+        worker_cpu_(worker_cpu) {
+    if (worker_cpu < -1 || worker_cpu >= CPU_SETSIZE)
+        throw std::invalid_argument("invalid motor worker CPU");
     for (std::size_t i = 0; i < legs_.size(); ++i) {
         legs_[i] = std::make_unique<LegRuntime>();
     }
@@ -1004,7 +1010,16 @@ void MotorBank::start() {
     running_.store(true);
     try {
         for (std::size_t i = 0; i < legs_.size(); ++i) {
-            legs_[i]->thread = std::thread(&MotorBank::run_leg, this, i);
+            auto &worker = legs_[i]->thread;
+            worker = std::thread(&MotorBank::run_leg, this, i);
+            if (worker_cpu_ >= 0) {
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                CPU_SET(worker_cpu_, &mask);
+                const int error = pthread_setaffinity_np(worker.native_handle(), sizeof(mask), &mask);
+                if (error != 0)
+                    throw std::system_error(error, std::generic_category(), "pinning Go2 motor worker");
+            }
         }
     } catch (...) {
         stop();
@@ -1841,7 +1856,8 @@ void Hardware::start() {
         const bool command_watchdog = h.config.board_profile == BoardProfile::kNewBigcore ||
             h.config.board_profile == BoardProfile::kNewSmallcore;
         const bool native_uart = h.config.board_profile == BoardProfile::kNewBigcore;
-        h.motors = std::make_unique<MotorBank>(h.config.legs, command_watchdog, native_uart);
+        h.motors = std::make_unique<MotorBank>(h.config.legs, command_watchdog, native_uart,
+            h.config.motor_worker_cpu);
         if (h.config.imu_driver == "drv_spi_bmi270") {
             struct imu_spi_config spi{};
             spi.bits_per_word = 8;

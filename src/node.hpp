@@ -9,6 +9,8 @@
 #include "policy.hpp"
 #include <atomic>
 #include <fstream>
+#include <mutex>
+#include <thread>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <sensor_msgs/msg/imu.hpp>
@@ -27,6 +29,9 @@ class Node final : public rclcpp::Node {
     Node();
     ~Node() override;
     private:
+    void start_control_thread(int cpu, int priority);
+    void stop_control_thread();
+    void run_control_loop();
     void control_tick();
     void policy_tick();
     void publish_imu();
@@ -53,7 +58,11 @@ class Node final : public rclcpp::Node {
     std::unique_ptr<Controller> controller_;
     std::unique_ptr<Policy> policy_;
     rclcpp::CallbackGroup::SharedPtr control_group_, policy_group_;
-    rclcpp::TimerBase::SharedPtr control_timer_, policy_timer_, imu_timer_, joints_timer_, status_timer_;
+    std::mutex control_input_mutex_;
+    std::thread control_thread_;
+    std::atomic<bool> stop_control_{false};
+    std::uint64_t control_skipped_input_{0}, control_skipped_deadline_{0};
+    rclcpp::TimerBase::SharedPtr policy_timer_, imu_timer_, joints_timer_, status_timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr velocity_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr rc_velocity_sub_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr web_velocity_sub_;

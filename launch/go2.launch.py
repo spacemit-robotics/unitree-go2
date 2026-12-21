@@ -39,6 +39,9 @@ def _make_node(context):
     identity = local.get("robot", {})
     local_parameters = local.get("go2", {}).get("ros__parameters", {})
     board_profile = LaunchConfiguration("board_profile").perform(context) or identity.get("board_profile", "legacy_usb")
+    affinity_profile = context.environment.get("GO2_AFFINITY_PROFILE")
+    if affinity_profile and affinity_profile != board_profile:
+        raise RuntimeError("GO2_AFFINITY_PROFILE conflicts with board_profile")
     robot = LaunchConfiguration("robot").perform(context) or identity.get("id", "go2")
     if not isinstance(robot, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", robot):
         raise RuntimeError("invalid robot ID")
@@ -203,11 +206,15 @@ def _make_node(context):
             )
         )
     if web_enabled:
+        web_cpus = context.environment.get("GO2_WEB_CPUS", "").strip()
+        if web_cpus and not re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", web_cpus):
+            raise RuntimeError("GO2_WEB_CPUS must be a CPU list such as 6,7 or 4-6")
         actions.append(
             Node(
                 package="unitree_go2",
                 executable="web_teleop_server.py",
                 name="go2_web",
+                prefix=f"taskset -c {web_cpus}" if web_cpus else None,
                 output="screen",
                 sigterm_timeout="35",
                 parameters=[

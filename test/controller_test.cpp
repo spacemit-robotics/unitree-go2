@@ -726,7 +726,8 @@ int main() {
         assert(manual.status().protective_crouch);
     }
     for (const auto &[name, mode] : std::vector<std::pair<const char *, Mode>>{
-            {"navigation", Mode::kSuperMimicRough}, {"ai_agent", Mode::kSuperMimicRough}, {"walk", Mode::kWalk},
+            {"navigation", Mode::kWalk}, {"ai_agent", Mode::kWalk}, {"walk", Mode::kWalk},
+            {"supermimic_rough", Mode::kSuperMimicRough},
             {"rollover", Mode::kRollover}, {"crouch", Mode::kCrouch}, {"wave", Mode::kWave},
             {"sit", Mode::kSit}, {"terrain", Mode::kTerrain}, {"forward_jump", Mode::kForwardJump}})
         assert(go2::parse_mode(name) == mode);

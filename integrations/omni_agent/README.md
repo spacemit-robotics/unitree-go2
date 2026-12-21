@@ -260,8 +260,8 @@ sudo ./run.sh ctl place add 会议室A
 ## 交互和接管验收
 
 1. 先核实遥控接管、物理停止、语音打断、失联和锁存。对照 `ctl status` 检查所有权和故障。未确认停止时不得继续发动作。
-2. 在受控空场地验证短距离行走、转向、取消和接管。当前仓库的 AI 档使用 `supermimic_rough`，旧机型也可能报告
-   `walk`、`free_walk` 或 `b_v2_stand`。步幅里程需要按实际步态复测，沿用的 `GO2_STRIDE_SCALE` 不能代替实测。
+2. 在受控空场地验证短距离行走、转向、取消和接管。AI 档和导航档共用平地步态 `walk`，通过 `ai_agent_enabled` 和 `navigation_enabled` 区分速度来源。
+   旧版控制器也可能报告 `supermimic_rough`、`free_walk` 或 `b_v2_stand`。步幅里程需要按实际步态复测，沿用的 `GO2_STRIDE_SCALE` 不能代替实测。
    横移未指定距离时默认 1 米，例如“往左挪一点”。“向右平移半米”按 0.5 米执行。横移距离按下发速度估算，无法核验实际位移。
 3. 验证 PCT 到点、转向、定位掉线和抢占。检查快照能被模型读取后，再验证“找会议室”。每站 `look: true`，最后留在路线的最后一站。
    `planner.context.keep_frames = 4` 让汇报时仍可看到四站的照片。若新增观察点，请同时核对图像数量和模型上下文预算。

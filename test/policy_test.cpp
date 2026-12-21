@@ -177,6 +177,18 @@ void check_policy_contracts(const std::string& models) {
     rejects([&] { test_adapter().action_to_hardware_targets(invalid_action, Mode::kWave); });
 
     go2::Policy policy(models, GO2_TEST_POLICY_CONFIG, test_adapter_ptr());
+    const auto config = YAML::LoadFile(GO2_TEST_POLICY_CONFIG);
+    const auto manifest = config["model_manifest"]["models"];
+    const auto walk_path = config["rl_policy"]["onnx_infer"]["policies"]["walk"]["model_path"].as<std::string>();
+    const auto walk_action = policy.infer(Mode::kWalk, walking, &state, 0U);
+    for (const char* input : {"walk", "navigation", "ai_agent"}) {
+        assert(manifest[input]["path"].as<std::string>() == walk_path);
+        const auto mode = go2::parse_mode(input);
+        assert(mode == Mode::kWalk && policy.has_model(mode));
+        const auto action = policy.infer(mode, walking, &state, 0U);
+        for (std::size_t i = 0; i < action.size(); ++i)
+            near(action[i], walk_action[i]);
+    }
     struct SmokeCase {
         Mode mode;
         std::size_t dimension;

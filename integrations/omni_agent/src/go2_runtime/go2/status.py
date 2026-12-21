@@ -36,9 +36,7 @@ LONG_FINITE_MODES = ('heart', 'dance')
 UNINTERRUPTIBLE_MODES = FLIP_MODES + LONG_FINITE_MODES
 UPRIGHT_MODES = ('handstand', 'leggedstand')   # their exit runs free_walk for 2 s, then FixStand
 WALK_REQUESTS = ('walk', 'navigation', 'follow', 'ai_agent')
-# Depending on firmware, AI and navigation may report walk, free_walk or b_v2_stand.
-# Each consumes /cmd_vel_ai in AI mode.
-# Current unitree-go2 shares SuperMimic between manual, navigation and AI.
+# Manual walking, navigation and AI share walk. Keep accepting older controllers' AI gaits.
 # A matching gait alone never establishes ownership. Check both input flags.
 AI_GAITS = ('walk', 'free_walk', 'b_v2_stand', 'supermimic_rough')
 AI_REQUESTS = ('ai_agent', 'navigation')

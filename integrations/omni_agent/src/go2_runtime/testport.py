@@ -20,7 +20,7 @@ from .safety.readiness import FakeTelemetry
 def fake_body(config) -> tuple["TestLink", FakeTelemetry, Callable[[], None]]:
     """假 go2（按真时间走）和跟着它动的假身体；返回 (link, telemetry, 停下假 go2 的函数)。"""
     fake = FakeGo2(now=time.monotonic(), ros_domain_id=config.ros_domain_id or 0,
-                   robot=config.go2_robot or "go2-demo", ai_gait="supermimic_rough")
+                   robot=config.go2_robot or "go2-demo")
     fake.set_mode("ai_agent")          # 操作员把狗交给大脑（遥控切到 AI 档）
     ticker = RealTimeTicker(fake).start()
     telemetry = FakeTelemetry(localized=False).follow(fake)

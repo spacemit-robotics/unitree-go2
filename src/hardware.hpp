@@ -208,6 +208,7 @@ struct HardwareConfig {
     int imu_baud{921600};
     std::string imu_gpiochip;
     int imu_gpio_line{0};
+    int motor_worker_cpu{-1};
     // Vectors: sensor -> body. Quaternion: body -> sensor, right-multiplied
     // onto sensor -> world attitude; these two rotations must be inverses.
     std::array<float, 9> imu_to_body_matrix{1, 0, 0, 0, 1, 0, 0, 0, 1};
