@@ -25,14 +25,14 @@ def ask(path: str, cmd: str, **fields) -> dict:
 
 
 def format_places(state: dict) -> str:
-    """place list 给人看的样子：先说定位上没上、现在在哪，再列地名和离这里多远。"""
+    """依次显示定位、最近一次路线回执和已标地点。"""
     loc, here = state.get("localization") or {}, state.get("here")
     if loc.get("localized"):
-        head = f"定位：上了（{loc.get('state')}，{loc.get('age_s')} s 前）"
+        head = f"已定位（{loc.get('state')}，{loc.get('age_s')} s 前）"
     elif loc.get("state") is None:
-        head = "定位：收不到定位状态（导航栈起了吗？）"
+        head = "未收到定位状态，请检查 saved_map 导航和 ROS 域"
     else:
-        head = f"定位：没上（{loc.get('state')}，{loc.get('age_s')} s 前）：遥控带狗走一走，RViz 变绿再标"
+        head = f"定位不可用（{loc.get('state')}，{loc.get('age_s')} s 前），请等待重新定位后再标定"
     lines = [head]
     problem = state.get("pose_problem")
     if problem:
@@ -40,7 +40,13 @@ def format_places(state: dict) -> str:
     if here is not None:
         lines.append(f"现在在：map ({here['x']:.2f}, {here['y']:.2f})，朝向 {here['yaw_deg']:.0f}°"
                      + ("" if loc.get("localized") and not problem else "（不可信）"))
-    lines.append(f"地图 {state.get('map')}，地名表 {state.get('file')}")
+    route = state.get("route")
+    if route is None:
+        lines.append("未收到全局路线状态，请检查 PCT 规划器")
+    else:
+        kind = "原地目标" if route.get("hold") else "路线"
+        lines.append(f"最近{kind}回执 {route['state']}，request_id={route['request_id']}")
+    lines.append(f"配置地图 {state.get('map')}，地名表 {state.get('file')}")
     if state.get("problem"):
         lines.append(f"地名表用不了：{state['problem']}")
     for p in state.get("places", []):

@@ -201,7 +201,6 @@ class MarkTests(AdapterCase):
         self.assertEqual(self.nav.places(), [])
 
     def test_list_shows_localization_and_distances(self):
-        from go2_runtime.cli import format_places
         self.tick(MARK_WINDOW_S, body=(2.0, 0.0))
         self.nav.mark_place("门口")
         self.tick(MARK_WINDOW_S + 0.2, body=(0.0, 0.0))
@@ -212,12 +211,23 @@ class MarkTests(AdapterCase):
             [(p["name"], p["distance_m"]) for p in state["places"]], [("门口", 2.0), ("访客休息区座位", 0.0)]
         )
         text = format_places(state)
-        self.assertIn("定位：上了", text)
+        self.assertIn("已定位", text)
+        self.assertIn("未收到全局路线状态", text)
         self.assertIn("门口：", text)
         self.assertIn("离这里 2.00 m", text)
         self.feed(localized="UNLOCALIZED")
-        self.assertIn("RViz 变绿再标", format_places(self.nav.list_places()))
+        self.assertIn("定位不可用", format_places(self.nav.list_places()))
         self.assertIn("不可信", format_places(self.nav.list_places()))
+
+    def test_place_list_reports_stale_odometry_despite_localization_heartbeat(self):
+        self.feed(status="idle")
+        self.clock.now += BODY_MAX_AGE_S + 0.1
+        self.nav.on_localization("LOCALIZED: timestamp_ns=17 generation=1", self.clock.now)
+        state = self.nav.list_places()
+        self.assertIsNone(state["here"])
+        text = format_places(state)
+        self.assertIn("机身里程计", text)
+        self.assertIn("路线回执 idle", text)
 
     def test_refuses_without_localization_or_while_moving(self):
         self.tick(MARK_WINDOW_S, localized="UNLOCALIZED")
@@ -714,6 +724,24 @@ class CancelTests(AdapterCase):
         self.assertTrue(self.nav.moving(), "别处的目标照样拦")
         self.clock.now += VELOCITY_LINGER_S + 0.1
         self.assertFalse(self.nav.listening(self.clock.now))
+
+    def test_same_cell_hold_replaces_previous_route_even_when_search_fails(self):
+        self.nav.start("门口")
+        self.ack("global")
+        self.nav.cancel()
+        self.assertEqual(self.goals[-1][0], "odom")
+        self.assertTrue(self.nav.moving())
+        # The saved-map planner clears the path before searching the replacement.
+        # Same-cell holds can end in failed, including as the first retained reply.
+        self.ack("failed")
+        self.assertFalse(self.nav.moving())
+        state = self.nav.list_places()
+        self.assertEqual(state["route"], {"state": "failed", "request_id": self.rid, "hold": True})
+        self.assertIn(f"原地目标回执 failed，request_id={self.rid}", format_places(state))
+        self.nav.start("门口")
+        self.ack("failed")
+        self.assertFalse(self.nav.list_places()["route"]["hold"])
+        self.assertEqual(self.nav.step(self.clock.now).outcome, PLANNING_FAILED)
 
     def test_cancel_after_the_hold_took_sends_nothing_more(self):
         self.nav.start("门口")
@@ -1522,12 +1550,12 @@ class RosLinkTests(unittest.TestCase):
         ((_, listen),) = created["timers"]
         link.navigator._goal = {"place": "x"}
         listen()
-        self.assertEqual(created["subs"][-1][:2], ("Twist", "/cmd_vel"))
+        self.assertEqual(created["subs"][-1][:2], ("Twist", "/navigation/cmd_vel"))
         self.assertEqual(created["subs"][-1][3], "sensor_data", "尽力而为：可靠、尽力而为的发布者都配得上")
         link.navigator._goal = None
         clock.now += VELOCITY_LINGER_S + 1
         listen()
-        self.assertEqual(created["destroyed"], ["/cmd_vel"])
+        self.assertEqual(created["destroyed"], ["/navigation/cmd_vel"])
 
 
 if __name__ == "__main__":

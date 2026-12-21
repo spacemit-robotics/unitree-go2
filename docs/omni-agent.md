@@ -6,8 +6,8 @@
 | --- | --- |
 | 唤醒、前进、转向、坐下 | K3 本地语音，免 API 密钥 |
 | 对话、多步任务 | 大模型 API |
-| 标记地点 | 外部 PCT 定位和地图，免 API 密钥 |
-| 说“去前台” | 大模型 API、PCT 导航和已标地点。无需相机 |
+| 标记地点 | 双目相机、IMU、标定和已定位的场地地图，免 API 密钥 |
+| 说“去前台” | 在上述基础上启用大模型 API、PCT 导航并标记前台，无需视觉大模型或拍照服务 |
 
 > **先确认遥控器能独立制动。** 在空旷平地操作，保持遥控器在线。按默认 [SBUS 映射](usage.md#55-遥控器)，紧急时将 H 置高并按 D。不要依赖语音或停止服务来紧急制动。
 
@@ -15,7 +15,7 @@
 
 在联网的 K3（Bianbu）上准备麦克风、扬声器、遥控器，以及 Git、repo、Python 3.11+、ROS 2 Humble 和 [Go2 软件依赖](usage.md#32-软件依赖)。整机目标还需要 `spacemit-onnxruntime` ≥ 2.0.8、`mpp`、`libjpeg-dev` 和 `pkg-config`。
 
-在空目录中用 Bash 编译。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。
+在空目录中用 Bash 编译。整机目标包含定位、导航和快照节点。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。允许 SDK 自动安装缺少的系统依赖时，可用 `AUTO_INSTALL_DEPS=yes m -j2`。
 
 ```bash
 mkdir -p ~/spacemit_robot
@@ -36,7 +36,7 @@ cd /opt/unitree-go2-agent
 sudo bin/go2-agent check --prepare-audio
 ```
 
-已安装的设备跳过 `install`。安装会保留已有配置，不启动服务。首次检查会下载并加载语音模型，请等命令成功结束。[完整安装与离线准备](../integrations/omni_agent/README.md#从-robotics-sdk-安装)
+同版本已安装时跳过 `install`。安装会保留已有配置，不启动服务，也不会覆盖旧版本。重新编译不会更新 `/opt/unitree-go2-agent`。首次检查会下载并加载语音模型，请等命令成功结束。[完整安装与离线准备](../integrations/omni_agent/README.md#从-robotics-sdk-安装)
 
 ## 日常启动
 
@@ -120,9 +120,9 @@ sudo bin/go2-agent check --probe-planner
 
 ## 标定地点和语音导航
 
-整机目标只提供导航适配器。需另行加载地图、启动 PCT 定位和规划，核对 [ROS 域和话题](../integrations/omni_agent/README.md#对齐现场接口)。
+整机目标已编入导航。新设备按[启动地图导航](../integrations/omni_agent/README.md#启动地图导航)准备模型、相机标定和地图。用遥控器让狗站稳，关闭 AI 和导航档，再单独启动 `saved_map`。只运行 `local` 无法按地名导航。
 
-[停止交互服务](#结束使用)后，只修改 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成已加载的地图名。只有列入 `face_on_arrival` 的地点，到达后才会转向标定时的朝向。
+[停止交互服务](#结束使用)后，替换 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成现场地图标识。这个字段只绑定地名表，地图由导航进程加载。`face_on_arrival` 中的地点到达后会转向标定朝向。
 
 ```json
 {
@@ -141,7 +141,7 @@ cd /opt/unitree-go2-agent/share/unitree_go2/omni_agent
 sudo ./run.sh ctl place list
 ```
 
-确认地图正确、定位为 `LOCALIZED`、位姿持续更新且可信。用遥控器带狗到每个地点，朝向目标方向，停稳至少 2 秒后分别标记。
+核对地图与现场一致、定位为 `LOCALIZED`、位姿可信且持续更新。首次启动规划器应能看到 `idle` 和 `request_id=0`。用遥控器带狗到每个地点，朝向目标方向，停稳至少 2 秒后分别标记。
 
 | 操作 | 命令 |
 | --- | --- |
@@ -161,4 +161,4 @@ sudo ./run.sh ctl place list
 | 启动失败 | `sudo journalctl -u go2-agent-preflight.service -b -n 60` |
 | 唤醒无声或不回应 | 检查 `/etc/voicekit/voicekit.json` 的声卡、`audio.wake_ack` 和 `omni-agent` 的 `controller` 授权 |
 | 能说话但不动 | 查看 `ctl status` 的 `issues`、`blockers` 和锁存原因，不要反复解锁 |
-| 能走但不能去前台 | 依次检查 `planner`、`ctl place list`、PCT 路线服务和 AI 档 |
+| 能走但不能去前台 | 检查 `planner`、`ctl place list`、AI 档和导航的 `/navigation/cmd_vel` 输出 |

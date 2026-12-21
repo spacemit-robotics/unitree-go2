@@ -47,7 +47,7 @@ Bianbu 4.0.8 的系统版 h11 低于 httpcore 的 Python 依赖要求。完整�
 
 `install` 只做首次安装，目标为 `/opt/unitree-go2-agent`。它建立服务账号和独立 Python 环境，保留原有本机配置，拒绝覆盖已安装的程序。设备已有独立的 VoiceKit 或 Omni Agent 服务时，先核对配置和套接字归属，避免同时运行两套服务。
 
-- **完整模式**。安装器从本机 `/etc/unitree-go2/robot.yaml` 读取机器人 ID 和 ROS 域，请按实际启动参数复核。在 `/etc/unitree-go2-agent/body.json` 填地图，在 `/etc/omni-agent/robot.toml` 填真实模型名称、地址和停止来源，另将 `LLM_API_KEY=...` 写入 root 所有的 `/etc/omni-agent/secrets.env`，权限 0600。需要已有的 PCT、相机帧源与已标定的地点。快照节点由本目标提供，启动方式见下文。
+- **完整模式**。安装器从本机 `/etc/unitree-go2/robot.yaml` 读取机器人 ID 和 ROS 域，请按实际启动参数复核。在 `/etc/unitree-go2-agent/body.json` 填地图，在 `/etc/omni-agent/robot.toml` 填真实模型名称、地址和停止来源，另将 `LLM_API_KEY=...` 写入 root 所有的 `/etc/omni-agent/secrets.env`，权限 0600。按下文单独启动导航。仅在需要给模型看图时启动快照节点。
 - **本地模式**。首次安装时改用 `sudo output/rootfs/bin/go2-agent install --fast-only`。新建配置只启用语音、快脑和本体，关闭慢脑、相机和导航。仍需真实机器人标识、ROS 域和独立停止手段。已有配置会保留，请勿用该选项切换现有部署。
 
 在设备上检查本机配置。先核对 `/etc/voicekit/voicekit.json` 的音频设备、唤醒词和授权。首次准备会以 voicekit 账号打开本地语音模型，可能下载资源，期间不打开声卡。完整模式可单独选择向配置的慢脑发送一条合成测试请求，可能产生推理费用。
@@ -58,9 +58,41 @@ sudo bin/go2-agent check --prepare-audio
 sudo bin/go2-agent check --probe-planner   # 完整模式按需执行
 ```
 
+### 启动地图导航
+
+`m` 已编译导航，`go2-agent start` 只启动交互服务。用运行导航的账号准备模型和现场数据。以下示例使用原生描述子地图，视觉地图与 PCT 规划图共用坐标系。其他地图的变换、建图和标定见[导航工作流](https://github.com/spacemit-robotics/ros2_spacemit_vslam/blob/main/src/navigation_bridge/navigation_workflow.md)。
+
+```bash
+cd ~/spacemit_robot/middleware/ros2/slam/spacemit-vslam
+bash tools/download_navigation_models.sh --las2-only
+```
+
+把 `root` 和 `site` 改为实际目录，`body_height` 改为站立行走时的实测机身高度（米）。确认相机空闲、遥控可独立停机，机器人站稳且 AI 和导航档均关闭。首次验证时隔离底盘速度输入，关闭其他目标发布者。另开 Bash 终端，按 `body.json` 设置 `ROS_DOMAIN_ID`，保持以下进程在前台运行。旧版安装若缺少 `share/bringup/launch/navigation_launch.py`，请先更新整机软件。
+
+```bash
+source /opt/ros/humble/setup.bash
+source /opt/unitree-go2-agent/local_setup.bash
+export MPP_PLUGIN_DIR=/opt/unitree-go2-agent/lib
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+root="$HOME/spacemit_vslam"
+site="$root/maps/office-1f"
+ROS_DOMAIN_ID="${ROS_DOMAIN_ID:?请先设置为机器人的 ROS 域}" \
+ros2 launch bringup navigation_launch.py source:=live profile:=saved_map \
+    go2_cpu_affinity:=true enable_screen:=false cmd_vel_topic:=/navigation/cmd_vel \
+    camera_config_file:="$root/config/camera.json" calibration_file:="$root/config/2.yaml" \
+    imu_calibration_file:="$root/config/2.yaml" bridge_config:="$root/config/stereo_navigation.yaml" \
+    body_height:=0.4 model_path:="$HOME/.cache/models/vision/LAS2_M_288x384.fp16.onnx" \
+    visual_map_directory:="$site/visual" visual_map_is_planning_map:=true \
+    tomogram_file:="$site/planning/nav_map.npz" pct_config_file:="$site/planning/pct.yaml"
+```
+
+使用 CosPlace + ALIKED 地图时，按[学习特征配置](https://github.com/spacemit-robotics/ros2_spacemit_vslam/blob/main/src/navigation_bridge/README.md#配置-cosplace-和-aliked)下载完整模型，核对 DeformConv 支持并传入三个重定位参数。保留上面的 `cmd_vel_topic`。切勿同时运行两套导航。
+
+等待定位后按[标定地点和语音导航](../../docs/omni-agent.md#标定地点和语音导航)验证。退出前由遥控接管并停稳，确认没有活动目标，再结束交互和导航。退出进程不能替代制动。
+
 ### 验证快照
 
-本目标通过 manifest 的 `linkfile` 使用 MPP 仓库的 `test/ros2_mpp_msgs`。SDK 先构建 `middleware/ros2/mpp_msgs`，再用系统 `mpp` 开发包、libjpeg 和 ROS 2 编译 `unitree_go2/left_snapshot`。普通运控目标不编译该节点。节点只消费导航已有的左目 MPP 帧，不会启动导航、相机采集或运控。
+整机目标先编译 SDK 的 MPP 和 `mpp_msgs`，再编译 `unitree_go2/left_snapshot`。普通运控目标不编译该节点。节点只消费导航发布的左目帧，不启动相机或运控。
 
 先确认导航栈在 `/camera/left/frame_desc` 发布配套的 `mpp_msgs/msg/MppVideoFrameDesc`。帧描述里只有缓冲区令牌，两个进程还要共享同一份 MPP 控制区。若相机使用随导航交付的独立 MPP 库，请先核对下面的[相机库兼容性](#相机库兼容性)。
 
@@ -78,7 +110,7 @@ ros2 run unitree_go2 left_snapshot
 
 #### 相机库兼容性
 
-默认构建通过 `pkg-config spacemit_mpp` 链接系统库。部分相机发布组件使用自带的 `libmpp.so.1`，其共享内存布局可能与系统的 `libspacemit_mpp.so.1` 不同。即使消息定义相同，快照也可能在 `SYS_Init` 阶段报 `bad shared memory header`。不要删除正在使用的 `/dev/shm/mpp_ctrl`，也不要替换系统库。
+快照通过 `pkg-config spacemit_mpp` 查找 MPP。整机目标应让相机和快照加载同一份 `libspacemit_mpp.so.1`。部分旧相机组件使用自带的 `libmpp.so.1`，共享内存布局可能不同。即使消息定义相同，快照也可能在 `SYS_Init` 阶段报 `bad shared memory header`。不要删除正在使用的 `/dev/shm/mpp_ctrl`，也不要替换系统库。
 
 对照相机组件的直接依赖和发布进程实际加载的路径选择库。若进程同时加载了两套 MPP，先确认负责帧分配的组件用哪套。下面的变量分别指向相机组件的 ELF 文件、相机进程号和确认过的 MPP 共享库绝对路径。
 
@@ -135,7 +167,7 @@ Go2 要求系统包 `spacemit-onnxruntime >= 2.0.8`，建议使用 `2.0.8+202612
 | --- | --- |
 | Omni Agent | 通过 [robot.toml](config/robot.toml) 选择语音服务、快脑白名单、视觉模型和现场任务。作为客户端连接本体套接字。 |
 | 本目录 | 读取 [body.json](config/body.json)，提供动作、地点标定、导航和拍照能力，管理控制权、租约、速度闸门和停止锁存。 |
-| 现场已有的服务 | Go2 负责运控和遥控切档，PCT 负责定位和规划。相机提供左目帧，独立启动的快照节点提供前视图像。语音和模型由各自服务负责。 |
+| 独立运行的服务 | Go2 负责运控和遥控切档。VSLAM 提供定位，PCT 和 SCAN 负责全局与局部规划，快照节点消费相机左目帧。语音和模型由各自服务负责。 |
 
 ## 在开发机上验证
 
@@ -213,7 +245,8 @@ sudo systemd-tmpfiles --create /etc/tmpfiles.d/unitree-go2-agent.conf
 - 按 `/go2/status` 的 `robot` 和 `ros_domain_id` 填写 `go2_robot`、`ros_domain_id`，按导航实际地图填写 `navigation.map`。
   示例的占位值会阻止本体启动。更换地图后先核对或重新标定地点。
 - 导航选 `pct`，读取 `/navigation/global_route_status`、`/navigation/localization_state`、`/navigation/map_to_odom`、
-  `/planning/body_odom` 和 `/cmd_vel`，向 `/move_base_simple/goal` 发送目标。不接导航时将整个 `navigation` 换成 `{"backend":"none"}`。
+  `/planning/body_odom` 和 `/navigation/cmd_vel`，向 `/move_base_simple/goal` 发送目标。不接导航时将整个 `navigation` 换成 `{"backend":"none"}`。
+- 升级时优先把导航的 `cmd_vel_topic` 改为 `/navigation/cmd_vel`。旧服务若固定发布到 `/cmd_vel`，必须显式设置 `navigation.topics.velocity` 为 `/cmd_vel`，保持底盘导航档关闭。适配器只订阅一个速度源。
 - 相机选 `snapshot`，调用已有的 `std_srvs/srv/Trigger` 快照服务。按现场值校对 `camera.service` 和可选的 `camera.ros_domain_id`。
   响应要提供 `front` 的 JPEG，格式见 [parse_reply](src/go2_runtime/camera/snapshot.py)。适配器不直接打开相机。节点启动与服务检查见[验证快照](#验证快照)。
   没有快照服务时将整个 `camera` 换成 `{"backend":"none"}`，并从交互配置去掉依赖照片的技能。
@@ -271,7 +304,7 @@ sudo ./run.sh ctl place add 会议室A
    继续已挂起任务使用 `resume: true`。远程通知没有发送服务，当前只在对话中汇报。
 
 **停止边界**　适配器只向 `/cmd_vel_ai` 发布速度，经 `/go2/set_mode` 请求模式。只有明确交接、AI 档有效且导航档关闭时才转发速度。
-PCT 没有按调用方取消的接口。适配器要求独占目标发布，等回执后才跟随，只用原地目标替换本次已确认的路线。
+适配器要求独占目标发布，等回执后才跟随。取消时用当前 `odom` 位姿替换本次已确认的目标。若起终点在同一栅格，`ctl place list` 可能显示“原地目标回执 failed”。请核对 `request_id` 递增、旧路径清空及机身停稳。普通目标的 `failed` 仍表示规划失败。
 检测到其他目标发布者或编号异常会放弃跟随。DDS 发现和回执都有延迟，无法排除同时发目标的竞争。联调时请关闭其他目标发布者。
 
 Go2 的导航档会直接使用 `/cmd_vel`，终端工具也能通过 `/cmd_vel_direct` 和 `/go2/set_mode` 绕开本进程。

@@ -45,9 +45,8 @@ class Place:
 class NavigationTopics:
     """PCT 后端的默认 ROS 话题。"""
     goal: str = "/move_base_simple/goal"
-    # 只订阅控制器的速度，经闸门转发到 topics.ai_agent_velocity。
-    # 对方写死了 /cmd_vel、不能重映射：遥控切到导航档时它绕过闸门（README「停止边界」）
-    velocity: str = "/cmd_vel"
+    # saved_map 的独立速度话题。只经输出闸门转发到 topics.ai_agent_velocity。
+    velocity: str = "/navigation/cmd_vel"
     route_status: str = "/navigation/global_route_status"
     localization_state: str = "/navigation/localization_state"
     map_to_odom: str = "/navigation/map_to_odom"
@@ -60,7 +59,7 @@ class Navigation:
     pct 接 导航栈（navigation/pct.py），地名表在 places_file，要写 map。"""
     backend: str = "none"
     places: tuple[Place, ...] = ()          # 只给假导航；pct 的地名表在 places_file，操作员标
-    map: str = ""                           # pct：导航栈用的离线地图名（导航目录下的 current-map）；地名表绑这张图
+    map: str = ""                           # pct：现场地图标识，地名表绑定到这张图
     places_file: str = ""                   # pct：地名表；空是 state_dir 下的 places.json
     topics: NavigationTopics = field(default_factory=NavigationTopics)
     tolerance_m: float = 0.5                # place_reached 的容差：停下时离目标这么近算到（旧边车 0.5 m）
@@ -248,7 +247,7 @@ def _navigation(raw: Any) -> Navigation:
             raise ValueError(f"navigation.{key} 要是字符串")
     if backend == "pct" and not str(raw.get("map", "")).strip():
         raise ValueError(
-            "pct 要写 navigation.map：导航栈用的离线地图名（导航目录下的 current-map 指的那个），地名表绑它"
+            "pct 要写 navigation.map，地名表按实际加载的地图区分"
         )
     topics = raw.get("topics", {})
     if not isinstance(topics, dict):

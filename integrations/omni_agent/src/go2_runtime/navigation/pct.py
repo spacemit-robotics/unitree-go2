@@ -8,8 +8,8 @@
   机身在 ARRIVE_STILL_S 内的移动量，避免依赖 completed 状态或受地面高度差影响。
 
 速度与停止
-- 后端订阅 /cmd_vel，AI 档由 runtime 通过输出闸门转发。遥控切到导航档时，控制器可以直接
-  使用导航速度，详见 README 的停止边界。位姿或速度过期时暂停转发。
+- 后端默认订阅 /navigation/cmd_vel，AI 档由 runtime 通过输出闸门转发。位姿或速度过期时暂停转发。
+  底盘导航档直接使用 /cmd_vel，不能与 Agent 的速度输入混用。
 
 里程计重置与重新定位
 - 位姿突跳先等 JUMP_RECOVER_S，短时跳回按毛刺处理。持续跳变后，即使旧状态仍为 LOCALIZED，
@@ -562,18 +562,26 @@ class PctNavigator:
         return {"name": name}
 
     def list_places(self) -> dict[str, Any]:
-        """地名表，加上现在的定位和位置、离每个地名多远：标的时候看定位上没上，标完走开看读数对不对。"""
+        """报告定位、标定地点和最近一次路线回执。回执是保留消息，不能用于判断进程存活。"""
         places = self.table.load()
         with self._lock:
             now = self.clock()
             loc, localized, pose = self._localization, self._localized(now), self._map_pose(now)
             problem = self._pose_problem(now)
+            route = None
+            if self._route:
+                status = self._route[0]
+                route = {"state": status["state"], "request_id": status["request_id"],
+                         "hold": self._hold is not None and self._hold["request_id"] == status["request_id"]}
+            if not self._stack_running(now):
+                problem = problem or "未收到新鲜的机身里程计"
         here = None if pose is None else {"x": round(pose[0], 3), "y": round(pose[1], 3),
                                           "yaw_deg": round(math.degrees(pose[2]), 1)}
         return {"map": self.table.map_name, "problem": self.table.problem, "file": str(self.table.path),
                 "localization": {"localized": localized, "state": None if loc is None else loc[0],
                                  "age_s": None if loc is None else round(now - loc[1], 1)},
                 "here": here, "pose_problem": problem,
+                "route": route,
                 "places": [{"name": p.name, "x": p.x, "y": p.y, "yaw_deg": round(math.degrees(p.yaw), 1),
                             "recorded_at": p.recorded_at,
                             "distance_m": None if pose is None else round(math.hypot(p.x - pose[0], p.y - pose[1]), 2)}
