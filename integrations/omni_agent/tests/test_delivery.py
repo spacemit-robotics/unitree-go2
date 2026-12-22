@@ -23,6 +23,11 @@ class DeliveryTests(unittest.TestCase):
         patch = mock.patch.object(app, "PREFIX", self.prefix)
         patch.start()
         self.addCleanup(patch.stop)
+        for key, path in (("QWEN_CFG", self.prefix / "go2-qwen3-asr.json"),
+                          ("QWEN_SERVER", self.prefix / "spacemit-asr-qwen3")):
+            patch = mock.patch.object(app, key, path)
+            patch.start()
+            self.addCleanup(patch.stop)
         path = self.prefix / app.SHARE / "config/robot.toml"
         path.parent.mkdir(parents=True)
         path.write_bytes((HERE / "config/robot.toml").read_bytes())
@@ -78,6 +83,10 @@ class DeliveryTests(unittest.TestCase):
                 app.wake_ack(stage, download=True)
             clip = app.wake_ack(stage, download=True)
             voice = app.voice_config(stage)
+            qwen = app.voice_config(stage, qwen=True)
+            self.assertEqual(qwen["audio"]["asr"], {"model": "qwen3-asr", "endpoint": app.QWEN_ENDPOINT})
+            self.assertEqual(qwen["audio"]["tts"], voice["audio"]["tts"])
+            self.assertEqual(qwen["audio"]["wake_ack"], voice["audio"]["wake_ack"])
             self.assertEqual(json.loads(template.read_text()), self.voice)
             self.assertEqual(voice["audio"]["kws"], {
                 "model_dir": "/var/lib/voicekit/.cache/models/kws/xiaojin-ft06j-s3e9-t070", "threads": 1})
@@ -103,6 +112,69 @@ class DeliveryTests(unittest.TestCase):
         current.write_bytes(b"site settings")
         app.write_once(current, "replacement", app.VOICE)
         self.assertEqual(current.read_bytes(), b"site settings")
+
+    def test_qwen_endpoint_alone_does_not_claim_an_external_server(self):
+        self.voice["audio"]["asr"] = {"model": "qwen3-asr", "endpoint": app.QWEN_ENDPOINT}
+        app.validate(self.site, self.voice, self.body)
+        files = app.unit_files(self.site, self.body)
+        self.assertNotIn(app.service("asr"), files)
+        self.assertNotIn(app.service("asr"), files[app.service("voice")])
+        app.QWEN_CFG.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "launcher"):
+            app.validate(self.site, self.voice, self.body)
+        app.QWEN_SERVER.touch(mode=0o755)
+        app.validate(self.site, self.voice, self.body)
+        self.voice["audio"]["asr"]["endpoint"] = "http://elsewhere:8063/v1/chat/completions"
+        with self.assertRaisesRegex(ValueError, "Local ASR requires"):
+            app.validate(self.site, self.voice, self.body)
+
+    def test_local_asr_preparation_is_separate_from_voicekit(self):
+        body, voice = self.prefix / "body.json", self.prefix / "voice.json"
+        body.write_text(json.dumps(self.body))
+        self.voice["audio"]["asr"] = {"model": "qwen3-asr", "endpoint": app.QWEN_ENDPOINT}
+        voice.write_text(json.dumps(self.voice))
+        app.QWEN_CFG.write_text('{"model":"qwen3-asr","a100_cores":[4,5]}')
+        app.QWEN_SERVER.touch(mode=0o755)
+        with mock.patch.object(app, "BODY_CFG", body), mock.patch.object(app, "VOICE_CFG", voice), \
+                mock.patch.object(app, "check_ep"), mock.patch.object(app, "as_user") as invoke, \
+                mock.patch.object(app, "run"):
+            for prepare in (False, True):
+                invoke.reset_mock()
+                app.check(self.site, prepare_audio=prepare)
+                expected = "--prepare" if prepare else "--check"
+                invoke.assert_any_call(app.VOICE, app.QWEN_SERVER, "--config", app.QWEN_CFG, expected)
+                self.assertEqual(sum(app.QWEN_SERVER in c.args for c in invoke.call_args_list), 1)
+            app.QWEN_CFG.unlink()
+            invoke.reset_mock()
+            app.check(self.site, prepare_audio=True)
+            self.assertFalse(any(app.QWEN_SERVER in c.args for c in invoke.call_args_list))
+
+    def test_local_server_waits_for_preflight_and_controls_readiness(self):
+        app.QWEN_CFG.touch()
+        files = app.unit_files(self.site, self.body)
+        name = app.service("asr")
+        unit = files[name]
+        for directive in ("User=voicekit", "Type=notify", "Restart=on-failure", "CPUAffinity=6 7",
+                          "After=" + app.PREFLIGHT, f"ExecStart=:{app.QWEN_SERVER} --config {app.QWEN_CFG}"):
+            self.assertIn(directive + "\n", unit)
+        self.assertNotIn("EnvironmentFile=", unit)
+        self.assertNotIn("EP_INTRA_THREAD_AFFINITY", unit)
+        self.assertIn(name, files[app.TARGET])
+        for part in ("core", "voice"):
+            for key in ("Requires=", "After="):
+                line = next(line for line in files[app.service(part)].splitlines() if line.startswith(key))
+                self.assertIn(name, line)
+        with mock.patch.object(app, "SYSTEMD", self.prefix), mock.patch.object(app, "run"):
+            app.publish(files)
+            app.QWEN_CFG.unlink()
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                app.require_current(self.site, self.body)
+            app.publish(app.unit_files(self.site, self.body))
+            self.assertFalse((self.prefix / name).exists())
+            (self.prefix / name).write_text("external unit")
+            with self.assertRaisesRegex(ValueError, "Refusing"):
+                app.publish(files)
+            self.assertEqual((self.prefix / name).read_text(), "external unit")
 
     def test_controller_and_placeholder_required(self):
         self.voice["users"]["omni-agent"] = "observer"
@@ -180,6 +252,9 @@ class DeliveryTests(unittest.TestCase):
         files = app.unit_files(self.site, self.body)
         self.assertEqual(len(files), 7)
         for name in app.NAMES:
+            if name == "asr":
+                self.assertNotIn(app.service(name), files)
+                continue
             unit = files[app.service(name)]
             self.assertIn(f"PartOf={app.TARGET}\n", unit)
             self.assertIn(f"Requires={app.PREFLIGHT}\n", unit)
@@ -221,6 +296,7 @@ class DeliveryTests(unittest.TestCase):
 
     def test_systemd_preflight_command_runs_checks_and_prepares_directories(self):
         with mock.patch.object(app.sys, "argv", ["go2-agent", "preflight"]), \
+                mock.patch.object(app, "BODY_CFG", self.prefix / "body.json"), \
                 mock.patch.object(app.os, "geteuid", return_value=0), \
                 mock.patch.object(app, "toml", return_value=self.site), \
                 mock.patch.object(app, "active", return_value=False), \

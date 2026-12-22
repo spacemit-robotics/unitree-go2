@@ -1,6 +1,6 @@
 # Go2 语音控制指南
 
-[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
+[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [切换模型](#切换模型) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
 
 | 想做什么 | 需要准备 |
 | --- | --- |
@@ -36,7 +36,9 @@ cd /opt/unitree-go2-agent
 sudo bin/go2-agent check --prepare-audio
 ```
 
-同版本已安装时跳过 `install`。安装会保留已有配置，不启动服务，也不会覆盖旧版本。重新编译不会更新 `/opt/unitree-go2-agent`。首次检查会下载并加载语音模型，请等命令成功结束。[完整安装与离线准备](../integrations/omni_agent/README.md#从-robotics-sdk-安装)
+首次检查会下载并加载语音模型，请等命令成功结束。同版本已安装时跳过 `install`。重新编译后，已有设备请按[升级流程](../integrations/omni_agent/README.md#升级已安装的程序)更新 `/opt/unitree-go2-agent`。
+
+默认使用 SenseVoice。首次安装也可加 `--asr qwen3-asr --backend gguf`。旧版 SMT 设备将 `gguf` 换为 `smt`。[如何选择后端](../integrations/omni_agent/README.md#qwen3-asr)
 
 ## 日常启动
 
@@ -87,6 +89,32 @@ sudo bin/go2-agent stop
 ```
 
 运控仍在运行。手动启动的运控，先让机器狗蹲下，再回原终端按 `Ctrl+C`。验证手动启停后，可用 `sudo bin/go2-agent enable` 开启交互服务自启，`sudo bin/go2-agent disable` 取消，下次开机生效。
+
+## 切换模型
+
+如果旧版没有 `models` 命令，先[升级一次](../integrations/omni_agent/README.md#升级已安装的程序)。以后切换已支持的模型无需重新编译。首次使用新模型时可能需要联网下载权重。
+
+例如把 SenseVoice 换成本地 Qwen3-ASR。新版 llama 用 `gguf`，原版 `0.2.5` 用 `smt`，具体见[后端要求](../integrations/omni_agent/README.md#qwen3-asr)。`set` 只暂存选择，预检失败时无需停服。
+
+```bash
+cd /opt/unitree-go2-agent
+sudo bin/go2-agent models list
+sudo bin/go2-agent models set asr qwen3-asr --backend gguf
+sudo bin/go2-agent models list
+```
+
+可连续 `set` 多项，`apply` 会一次应用全部暂存项。确认列表中的 `pending` 符合预期，或用 `sudo bin/go2-agent models discard` 放弃整批修改。
+
+确认遥控已接管、机器狗停稳、AI 和导航档关闭，遥控能独立停机。停止交互期间语音停机不可用。逐行执行，成功后再执行下一行。已停服时跳过第一行。
+
+```bash
+sudo bin/go2-agent stop
+sudo bin/go2-agent models apply
+sudo bin/go2-agent start
+bin/go2-agent status
+```
+
+启动后[试说一句](#验证语音)。只换回 SenseVoice，用 `sudo bin/go2-agent models set asr sensevoice` 后重复上述步骤。要恢复上一整版配置，停服后执行 `sudo bin/go2-agent models rollback`，成功后手动启动。更多示例见[其他语音模型、慢脑和离线准备](../integrations/omni_agent/README.md#切换设备模型)。
 
 ## 接入大模型
 
