@@ -56,7 +56,7 @@ beyond = ["跳", "舞", "空翻", "跟头", "筋斗", "翻滚", "打滚", "倒�
 
 [core.fast.cancel_commands]
 "退出跟随" = "body:follow_person"
-"停止跟随" = "body:follow_person"
+"结束跟随" = "body:follow_person"
 "取消跟随" = "body:follow_person"
 "别跟了" = "body:follow_person"
 "别跟着我了" = "body:follow_person"

@@ -126,6 +126,27 @@ class FollowTests(BodyCase):
         self.advance(0.1)
         self.assertFalse(self.follow.enabled)
 
+    def test_delayed_session_accepts_only_current_observations(self):
+        self.follow.ack = False
+        ros = RosGo2.__new__(RosGo2)
+        ros.node = Mock()
+        ros.node.get_clock().now().nanoseconds = 2_000_000_000
+        ros._follow_sample = None
+        self.go2.follow_sample = ros.follow_sample
+        self.submit("follow_person")
+        self.advance(0.5)
+        self.assertGreater(len(self.follow.sent), 1)
+        self.assertTrue(all(enabled and v == (0, 0, 0) for _, enabled, v in self.follow.sent))
+
+        # The controller acknowledges the grant after several heartbeats.
+        self.follow.enabled = True
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=990_000_000))
+        twist = SimpleNamespace(linear=SimpleNamespace(x=0.14, y=0.0), angular=SimpleNamespace(z=0.0))
+        for session, expected in ((9, 0.0), (10, 0.14)):
+            ros._on_follow(SimpleNamespace(header=header, start_ns=session, observation_ns=1_980_000_000, twist=twist))
+            self.advance(0.05)
+            self.assertEqual(self.follow.sent[-1], (123, True, (expected, 0.0, 0.0)))
+
     def test_ros_preserves_stamps_and_drops_foreign_session(self):
         link = RosGo2.__new__(RosGo2)
         link.node = Mock()

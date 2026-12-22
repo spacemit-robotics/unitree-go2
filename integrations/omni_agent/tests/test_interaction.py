@@ -70,6 +70,7 @@ class TextInteractionTests(ServerCase):
         self.assertFalse(link.enabled)
         await say("好的")
         await self.wait_for(chat, "actions.list", lambda s: link.enabled and s["actions"])
+        self.assertIn("好的", (await asyncio.wait_for(chat.stdout.readline(), 5)).decode())
         await say("别跟了")
         ended = await self.wait_for(chat, "actions.list", lambda s: s["actions"][0]["finished_at"])
         action, = ended["actions"]
@@ -77,6 +78,7 @@ class TextInteractionTests(ServerCase):
                          ("follow_person", "canceled", True))
         self.assertFalse(link.enabled)
         self.assertTrue(self.body.ownership.owned)
+        self.assertIn("已取消", (await asyncio.wait_for(chat.stdout.readline(), 5)).decode())
         await say("/quit")
         self.assertEqual(await asyncio.wait_for(chat.wait(), 5), 0)
 

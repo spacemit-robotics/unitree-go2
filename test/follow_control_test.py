@@ -115,8 +115,9 @@ def check(node, executable, models, scenario, directory):
             "-p", "motion_log_path:=/dev/null", "-p", f"model_path:={models}"]
     if scenario == "agent":
         args.extend(["-p", f"policy_config:={mock_policy(directory)}"])
-    for topic in ("status", "web_alive", "sbus_slot", "sbus_alive", "set_mode_web", "set_mode_rc", "person_follow/cmd_vel",
-                  "person_follow/navigation_busy", "person_follow/session_alive", "person_follow/agent"):
+    for topic in ("status", "web_alive", "sbus_slot", "sbus_alive", "set_mode_web", "set_mode_rc",
+                  "person_follow/cmd_vel", "person_follow/navigation_busy", "person_follow/session_alive",
+                  "person_follow/agent"):
         args.extend(["-r", f"/go2/{topic}:={prefix}{topic}"])
     args.extend(["-r", f"/cmd_vel_direct:={prefix}direct"])
     state = {}

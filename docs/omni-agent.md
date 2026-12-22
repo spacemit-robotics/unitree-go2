@@ -92,7 +92,7 @@ sudo env GO2_PERSON_FOLLOW_NAVIGATION_ROOT="$HOME/spacemit_vslam/config" bash ap
 2. 说“小进小进，跟着我”。听到确认问题后，确认前后有空间再说“好的”。首次加载需要时间，锁定目标后才会移动。跟随沿用原生选人逻辑，丢失后可能跟上其他人，靠得太近时可能后退。
 3. 再次唤醒即打断，也可说“小进小进，别跟了”。语音退出后仍在 AI 档。遥控接管会结束 Agent 跟随，切回 AI 档不会自动恢复。单次跟随最长约 5 分钟。
 
-升级保留已有配置。要用本地口令，将[配置模板](../integrations/omni_agent/config/robot.toml)的 `[core.fast.confirm_commands]` 和 `[core.fast.cancel_commands]` 两段合入 `/etc/omni-agent/robot.toml`，停稳后重启交互服务。
+升级保留已有配置。将[配置模板](../integrations/omni_agent/config/robot.toml)的 `[core.fast.confirm_commands]` 和 `[core.fast.cancel_commands]` 两段合入 `/etc/omni-agent/robot.toml`，停稳后重启交互服务。若试用版配置中有“停止跟随”，请改为“结束跟随”，避免与通用停止口令冲突。
 
 ## 结束使用
 
