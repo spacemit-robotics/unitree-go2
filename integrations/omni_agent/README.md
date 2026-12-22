@@ -58,6 +58,17 @@ sudo bin/go2-agent check --prepare-audio
 sudo bin/go2-agent check --probe-planner   # 完整模式按需执行
 ```
 
+### 升级已安装的程序
+
+已有 `/opt/unitree-go2-agent` 的设备，在新 SDK 中完成 `m` 后按以下步骤升级。先处理未应用的模型修改。确认遥控接管、机器狗停稳且 AI 和导航档都关闭，再[停止交互服务](../../docs/omni-agent.md#结束使用)。如另有独立的 Omni Agent 或 VoiceKit 服务，也要先停止。期间语音停机不可用。
+
+```bash
+cd ~/spacemit_robot
+sudo output/rootfs/bin/go2-agent upgrade
+```
+
+升级会保留 `/etc` 的配置和密钥、地点数据、停止锁存和模型缓存，以原配置检查新版程序并准备语音模型。检查报错时会还原旧程序。升级成功后旧程序保存在 `/opt/unitree-go2-agent.previous`，再次升级前请先归档该目录。升级不会启动服务。核对结果后按[日常启动](../../docs/omni-agent.md#日常启动)运行新版，刷新服务定义。若使用开机自启且暂不启动，请执行 `sudo /opt/unitree-go2-agent/bin/go2-agent enable` 刷新定义。
+
 ### 启动地图导航
 
 `m` 已编译导航，`go2-agent start` 只启动交互服务。用运行导航的账号准备模型和现场数据。以下示例使用原生描述子地图，视觉地图与 PCT 规划图共用坐标系。其他地图的变换、建图和标定见[导航工作流](https://github.com/spacemit-robotics/ros2_spacemit_vslam/blob/main/src/navigation_bridge/navigation_workflow.md)。
@@ -154,6 +165,38 @@ sudo bin/go2-agent stop   # 退出交互服务，不代替独立急停
 先完成手动启动和现场验证。需要开机启动交互服务时，用 `sudo bin/go2-agent enable`。它检查配置并启用 `go2-agent.target`，不立即启动。`sudo bin/go2-agent disable` 只取消开机启动。`stop` 只停止当前服务。更改慢脑或直连相机开关后，停止再手动启动一次以更新单元。
 
 `start` 和 `enable` 将受管单元写入 `/etc/systemd/system`。每次启动先检查配置、语音模型、Intent 和服务冲突。检查失败时查 `journalctl -u go2-agent-preflight.service`。独立安装的 VoiceKit、Omni Agent 不应与这套服务同时启动。交互进程异常退出后，systemd 等 2 秒再试，每个单元在 60 秒内最多启动 5 次。若有进程失效，请使用独立停止手段并检查控制权、锁存和服务状态。进程重启不保证语音停止通道已经恢复，也不会主动解除锁存。运控、导航和相机仍由现场单独管理。
+
+### 切换设备模型
+
+在 `/opt/unitree-go2-agent` 下执行。先看[停服和切换步骤](../../docs/omni-agent.md#切换模型)。`models list` 显示设备配置、暂存项和本机 VoiceKit 向 Model Zoo 查询的预设。注册成功不代表权重已下载或已通过推理验证。以下各行按需选用，可一次暂存多项。
+
+```bash
+sudo bin/go2-agent models list tts
+sudo bin/go2-agent models set tts kokoro_zh --voice zf_001
+sudo bin/go2-agent models set kws xiaojin-v1
+sudo bin/go2-agent models set vad silero
+sudo bin/go2-agent models set voiceprint campplus --database /var/lib/voicekit/speakers.db
+sudo bin/go2-agent models set planner your-model-name --base-url https://example.org/v1 --no-vision
+```
+
+- **语音**沿用声卡、用户授权和“我在”提示音。KWS 使用回声消除后的单声道输入，`xiaojin-v1` 和 Go2 微调版 `xiaojin-ft06j-s3e9-t070` 都使用 `xiaojin` 预设。VAD 请使用 `silero`，当前 SDK 注册了 `energy` 但尚未实现推理。`models set voiceprint off` 关闭声纹，保留原数据库。
+- **慢脑**需要先[配置 API 和密钥](../../docs/omni-agent.md#接入大模型)。`planner` 只更新已有的 `[planner.model]`，可选 `--vision`、`--no-vision` 和 `--context-window`。换地址后原密钥会用于新服务，请先核对目的地。`models apply` 不探测云端，另用 `check --probe-planner` 验证。
+- **Intent** 的模型与快脑标签配套，整机版本只允许查看。运控策略和导航模型由各自服务管理。
+
+交互服务停止后，`models apply` 会检查整机配置，并以 voicekit 账号准备本地语音模型，首次可能下载。切换失败会恢复原配置，已下载的缓存保留。若手工修改过配置，先用 `models discard` 放弃旧暂存，再重新选择。应用和回退都不会自动启停服务。
+
+#### Qwen3-ASR
+
+首次安装默认使用 SenseVoice。`install --asr qwen3-asr --backend gguf` 可与 `--fast-only` 同用。已安装设备使用 `models set asr qwen3-asr --backend gguf --a100-cores 4,5`。这两种方式都需要 SDK 中支持 `--check-runtime` 的 `spacemit-asr-qwen3`。本地 Qwen 仅改绑核时沿用原后端。首次选择未指定后端时使用 SMT。
+
+| 后端 | 已验证的 llama.cpp-tools-spacemit | 模型包 |
+|---|---|---|
+| `gguf` | `0.2.5+20261202`、`0.2.6+20261215` | `qwen3-asr-0.6B-gguf-q80-q40-mixed`，约 680 MiB |
+| `smt` | 支持 `--media-backend` 和 `--smt-config-dir` 的原版 `0.2.5` | `qwen3-asr-0.6B-dynq-q40`，约 580 MiB |
+
+预检会核对 llama 启动参数并拦截已知不兼容的版本，不加载权重。首次 `models apply` 或 `check --prepare-audio` 时下载缺少的权重，启动后请实际试说一句。离线时将模型包解压到 `/var/lib/voicekit/.cache/models/asr/`，确保 voicekit 账号可读。
+
+本地模式由 `go2-agent-asr.service` 监听 127.0.0.1 的 8063 端口。服务就绪后才启动语音和核心，端口被占用时启动失败。用 `journalctl -u go2-agent-asr.service -b` 核对 `core_ids`，SMT 模式下还可查看编码器 EP。使用外部服务时，在 `models set asr qwen3-asr` 后给出 `--endpoint` 和完整的 Chat Completions URL，按需加 `--server-model`，由对方管理进程和绑核。录音会发送给该服务，只配置可信地址。
 
 ### K3 资源配置
 
