@@ -115,7 +115,9 @@ def _make_node(context):
     # Leave shared/local YAML values intact unless the caller explicitly overrides them.
     # Only the serial backend opens motor devices; mock runs clear all approvals.
     sbus_enabled = LaunchConfiguration("sbus").perform(context).lower() in ("true", "1", "yes")
+    follow = LaunchConfiguration("person_follow").perform(context) == "true"
     web_enabled = LaunchConfiguration("web").perform(context).lower() in ("true", "1", "yes")
+    follow = follow and (web_enabled or sbus_enabled)
     teleop_source = (
         "any" if sbus_enabled and web_enabled else "sbus" if sbus_enabled else "web" if web_enabled else "none"
     )
@@ -132,6 +134,10 @@ def _make_node(context):
                     **board_parameters,
                     "robot": ParameterValue(robot, value_type=str),
                     "teleop_source": teleop_source,
+                    "person_follow_enabled": follow,
+                    "sbus_frame_timeout_sec": ParameterValue(
+                        LaunchConfiguration("sbus_frame_timeout_sec"), value_type=float
+                    ),
                     "sbus_connection_timeout_sec": ParameterValue(
                         LaunchConfiguration("sbus_connection_timeout_sec"), value_type=float
                     ),
@@ -163,6 +169,7 @@ def _make_node(context):
                 parameters=[
                     {
                         "device": sbus_device,
+                        "person_follow_enabled": follow,
                         "shared_control": sbus_enabled and web_enabled,
                         "connection_timeout_sec": ParameterValue(
                             LaunchConfiguration("sbus_connection_timeout_sec"), value_type=float
@@ -205,6 +212,26 @@ def _make_node(context):
                 ],
             )
         )
+    if follow:
+        # Only the follow session leaves go2.service's CPU3 cpuset. Its children
+        # also need CPU2 (video), CPU4 (depth) and the A100 workers on 8-11.
+        follow_prefix = None
+        if affinity_profile:
+            follow_prefix = (
+                "systemd-run --scope --quiet --collect --unit=go2-person-follow.scope "
+                "--property=PartOf=go2.service --property=AllowedCPUs=0-2,4-5,8-11 -- taskset -c 0,1,5"
+            )
+        actions.append(Node(
+            package="unitree_go2",
+            executable="person_follow_session.py",
+            name="go2_person_follow_session",
+            prefix=follow_prefix,
+            output="screen",
+            parameters=[{
+                "model_dir": LaunchConfiguration("person_follow_models"),
+                "navigation_root": LaunchConfiguration("person_follow_navigation"),
+            }],
+        ))
     if web_enabled:
         web_cpus = context.environment.get("GO2_WEB_CPUS", "").strip()
         if web_cpus and not re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", web_cpus):
@@ -221,6 +248,7 @@ def _make_node(context):
                     {
                         "web_port": int(LaunchConfiguration("web_port").perform(context)),
                         "shared_control": sbus_enabled and web_enabled,
+                        "person_follow_enabled": follow,
                         "web_root": str(Path(get_package_share_directory("unitree_go2")) / "web"),
                         "robot": ParameterValue(robot, value_type=str),
                         "network_mode": LaunchConfiguration("network_mode"),
@@ -328,6 +356,22 @@ def generate_launch_description():
             DeclareLaunchArgument("sbus_invert_forward", default_value="false", choices=["true", "false"]),
             DeclareLaunchArgument("sbus_invert_lateral", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("sbus_invert_yaw", default_value="true", choices=["true", "false"]),
+            DeclareLaunchArgument(
+                "person_follow", default_value=EnvironmentVariable("GO2_PERSON_FOLLOW", default_value="false"),
+                choices=["true", "false"],
+            ),
+            DeclareLaunchArgument(
+                "person_follow_models",
+                default_value=EnvironmentVariable(
+                    "GO2_PERSON_FOLLOW_MODELS", default_value=str(share / "policy")
+                ),
+            ),
+            DeclareLaunchArgument(
+                "person_follow_navigation",
+                default_value=EnvironmentVariable(
+                    "GO2_PERSON_FOLLOW_NAVIGATION_ROOT", default_value=str(Path.home())
+                ),
+            ),
             OpaqueFunction(function=_make_node),
         ]
     )

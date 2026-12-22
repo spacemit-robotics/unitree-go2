@@ -68,9 +68,12 @@ def main():
     parser.add_argument("--output", type=Path, help="Model directory; default: this application's policy/")
     parser.add_argument("--training-repo", type=Path, help="Local checkout containing self-trained model archives")
     parser.add_argument("--check", action="store_true", help="Verify local files without downloading")
+    parser.add_argument("--follow", action="store_true", help="Download only the YOLOv8n and AVTrack models")
     args = parser.parse_args()
     root = application_root()
     manifest = yaml.safe_load((root / "config/policies.yaml").read_text())["model_manifest"]
+    if args.follow:
+        manifest = manifest["person_follow"]
     destination = args.output or root / "policy"
     base_url = (args.base_url or manifest["archive"]["base_url"]).rstrip("/") + "/"
     missing = []

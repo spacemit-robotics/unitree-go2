@@ -65,6 +65,12 @@ def resolve(include_domain=False, **overrides):
 
 
 legacy = resolve()
+assert all(not node["person_follow_enabled"] for node in legacy)
+follow_nodes = resolve(person_follow="true", person_follow_navigation="/test/nav", person_follow_models="/test/models")
+assert len(follow_nodes) == 4
+assert all(follow_nodes[i]["person_follow_enabled"] for i in (0, 1, 3))
+assert follow_nodes[2]["navigation_root"] == "/test/nav" and follow_nodes[2]["model_dir"] == "/test/models"
+assert not resolve(person_follow="true", sbus="false", web="false")[0]["person_follow_enabled"]
 assert legacy[0]["walking_tilt_protection"] is True
 assert resolve(walking_tilt_protection="false")[0]["walking_tilt_protection"] is False
 assert legacy[-1]["ap_band"] == "a" and legacy[-1]["ap_channel"] == 0
@@ -280,6 +286,7 @@ with patch.dict(os.environ, GO2_AFFINITY_PROFILE="new_smallcore"):
         resolve(board_profile="legacy_usb")
 with patch.dict(os.environ, GO2_WEB_CPUS=""):
     assert not any(node_prefixes())
+    assert not any(node_prefixes(person_follow="true"))
 with patch.dict(os.environ, GO2_WEB_CPUS="6,7"):
     assert node_prefixes() == ["", "", "taskset -c 6,7"]
     assert not any(node_prefixes(web="false"))
@@ -345,6 +352,13 @@ with tempfile.TemporaryDirectory() as temp:
         assert env["GO2_CONTROL_RR_PRIORITY"] == "9"
         with patch.dict(os.environ, env):
             assert node_prefixes(board_profile=profile) == ["", "", "taskset -c 3"]
+            control, radio, session, web = node_prefixes(board_profile=profile, person_follow="true")
+            assert (control, radio, web) == ("", "", "taskset -c 3")
+            command = shlex.split(session)
+            assert command[:2] == ["systemd-run", "--scope"]
+            assert "--property=PartOf=go2.service" in command
+            assert "--property=AllowedCPUs=0-2,4-5,8-11" in command
+            assert command[-4:] == ["--", "taskset", "-c", "0,1,5"]
         config.write_text(f"robot:\n  board_profile: {profile}\n")
         with patch.object(affinity, "os") as sched:
             sched.environ = env

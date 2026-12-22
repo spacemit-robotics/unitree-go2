@@ -13,6 +13,7 @@
 #include <thread>
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include "unitree_go2/msg/follow_velocity.hpp"
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -51,7 +52,7 @@ class Node final : public rclcpp::Node {
     std::atomic<int> sbus_slot_{0};
     std::atomic<bool> rc_control_{false};
     TimePoint sbus_slot_at_{};
-    double sbus_connection_timeout_{1.0};
+    double sbus_connection_timeout_{1.0}, sbus_frame_timeout_{0.25};
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr white_light_service_;
     rclcpp::TimerBase::SharedPtr light_timer_;
     std::unique_ptr<Hardware> hardware_;
@@ -88,6 +89,18 @@ class Node final : public rclcpp::Node {
     std::array<std::string, kNumGo2Legs> native_uart_devices_{};
     double period_sum_ms_{0}, period_max_ms_{0};
     std::atomic<double> inference_ms_{0};
+    enum class FollowSource { kNone, kWeb, kSbus };
+    bool person_follow_enabled_{false};
+    std::atomic<bool> follow_preview_{false};
+    std::atomic<FollowSource> follow_source_{FollowSource::kNone};
+    std::atomic<int64_t> follow_start_ns_{0};
+    std::atomic<int64_t> follow_command_ns_{0};
+    rclcpp::Subscription<unitree_go2::msg::FollowVelocity>::SharedPtr person_follow_velocity_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr navigation_busy_sub_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr follow_session_sub_;
+    TimePoint follow_session_at_{};
+    bool follow_session_ok_{false};
+    std::atomic<bool> navigation_busy_{false};
     std::atomic<bool> navigation_mode_{false};
     std::atomic<bool> ai_agent_mode_{false};
     std::atomic<bool> calibration_active_{false};

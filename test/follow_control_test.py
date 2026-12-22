@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+# Copyright 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
+#
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise follow ownership with mock hardware and isolated ROS service names."""
+
+import importlib.util
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool, Int32, String
+from unitree_go2.msg import FollowVelocity
+from unitree_go2.srv import SetMode
+
+
+def check_navigation_guard():
+    script = Path(__file__).resolve().parents[1] / "scripts/person_follow_session.py"
+    spec = importlib.util.spec_from_file_location("person_follow_session", script)
+    session = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(session)
+    launch_active = session.live_navigation_launch
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = Path(tmp)
+        cmdline = proc / "123" / "cmdline"
+        cmdline.parent.mkdir()
+        cmdline.write_bytes(b"python3\0/opt/ros/humble/bin/ros2\0launch\0bringup\0navigation_launch.py\0")
+        assert launch_active(proc)
+        cmdline.write_bytes(cmdline.read_bytes() + b"source:=replay\0")
+        assert not launch_active(proc)
+        cmdline.write_bytes(b"ros2\0launch\0/opt/bringup/launch/navigation_launch.py\0source:=live\0")
+        assert launch_active(proc)
+        cmdline.write_bytes(b"bash\0-c\0ros2 launch bringup navigation_launch.py\0")
+        assert not launch_active(proc)
+
+    cls = session.PersonFollowSession
+    with patch.object(session, "live_navigation_launch", return_value=False) as launch, \
+            patch.object(session, "navigation_service_busy", return_value=False) as service:
+        node = Mock(active_at=time.monotonic(), failed=False, wait_for_manual=False, stop_deadline=0.0,
+                    attempted=False, children=[], navigation_busy=None, next_navigation_check=0.0)
+        node.get_subscriptions_info_by_topic.return_value = [Mock(node_name="vio_node")]
+        node.status_timeout.side_effect = lambda: cls.status_timeout(node)
+        node.check_navigation.side_effect = lambda now, starting: cls.check_navigation(node, now, starting)
+        node.start_pipeline.side_effect = lambda: node.children.append(Mock())
+        node.fail.side_effect = lambda reason: cls.fail(node, reason)
+        cls.update(node)
+        node.start_pipeline.assert_called_once()
+        node.active_at -= 1
+        cls.update(node)
+        assert not node.alive_pub.publish.call_args.args[0].data and node.wait_for_manual
+        node.stop.assert_called_once()
+        node.children.clear()
+        node.stop.reset_mock()
+        for automatic in (True, False):
+            cls.on_status(node, String(data=json.dumps({
+                "person_follow_preview": True, "person_follow_enabled": automatic,
+            })))
+            cls.update(node)
+            assert node.start_pipeline.call_count == (1 if automatic else 2)
+        node.stop.reset_mock()
+        node.start_pipeline.reset_mock()
+        # The launch appears between systemd checks, before ROS sees any video.
+        launch.return_value = True
+        cls.update(node)
+        node.stop.assert_called_once()
+        assert node.busy_pub.publish.call_args.args[0].data
+        node.children.clear()
+        launch.return_value = False
+        node.next_navigation_check = 0
+        cls.on_status(node, String(data='{"person_follow_preview":false}'))
+        cls.update(node)
+        assert not node.busy_pub.publish.call_args.args[0].data
+        node.start_pipeline.assert_not_called()
+        # A new preview request must recheck systemd even inside the one-second polling interval.
+        node.active_at = time.monotonic()
+        service.return_value = True
+        cls.update(node)
+        assert node.navigation_busy
+        node.start_pipeline.assert_not_called()
+        node.get_subscriptions_info_by_topic.return_value = [Mock(node_name="navigation_bridge")]
+        service.return_value = False
+        node.next_navigation_check = 0
+        cls.update(node)
+        assert node.navigation_busy
+
+
+def check(node, executable, models, scenario):
+    prefix = f"/follow_control_{os.getpid()}_{scenario}/"
+    # Exercise the handoff while the simulated controller is in FixStand.
+    args = [executable, "--ros-args", "-p", "backend:=mock", "-p", "teleop_source:=any",
+            "-p", "person_follow_enabled:=true", "-p", "stand_duration_sec:=5.0",
+            "-p", "motion_log_path:=/dev/null", "-p", f"model_path:={models}"]
+    for topic in ("status", "web_alive", "sbus_slot", "set_mode_web", "set_mode_rc", "person_follow/cmd_vel",
+                  "person_follow/navigation_busy", "person_follow/session_alive"):
+        args.extend(["-r", f"/go2/{topic}:={prefix}{topic}"])
+    args.extend(["-r", f"/cmd_vel_direct:={prefix}direct"])
+    state = {}
+    qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    node.create_subscription(String, prefix + "status", lambda m: state.update(json.loads(m.data)), qos)
+    web = node.create_client(SetMode, prefix + "set_mode_web")
+    radio = node.create_client(SetMode, prefix + "set_mode_rc")
+    alive = node.create_publisher(Bool, prefix + "web_alive", 1)
+    slot = node.create_publisher(Int32, prefix + "sbus_slot", 1)
+    busy = node.create_publisher(Bool, prefix + "person_follow/navigation_busy", qos)
+    health = node.create_publisher(Bool, prefix + "person_follow/session_alive", 1)
+    commands = node.create_publisher(FollowVelocity, prefix + "person_follow/cmd_vel", 1)
+    supervisor = node.create_timer(0.10, lambda: health.publish(Bool(data=True)))
+    child = subprocess.Popen(args)
+
+    def wait_for(condition, timeout=2):
+        end = time.monotonic() + timeout
+        while not condition():
+            assert child.poll() is None, "mock control process exited"
+            assert time.monotonic() < end, state
+            rclpy.spin_once(node, timeout_sec=0.02)
+
+    def mode(name, client=web, accepted=True):
+        result = client.call_async(SetMode.Request(mode=name))
+        wait_for(result.done)
+        assert result.result().accepted == accepted, result.result().message
+
+    def send_velocity(session, age_ns=0):
+        message = FollowVelocity(start_ns=session)
+        stamp = node.get_clock().now()
+        message.header.stamp = stamp.to_msg()
+        message.observation_ns = stamp.nanoseconds - age_ns
+        message.twist.linear.x = 0.3
+        commands.publish(message)
+        return stamp.nanoseconds
+
+    def enter(automatic):
+        heartbeat = node.create_timer(0.05, lambda: alive.publish(Bool(data=True)))
+        try:
+            wait_for(lambda: state["light_fault"] != "web_no_data")
+            mode("person_follow" if automatic else "person_follow_preview")
+            wait_for(lambda: state["person_follow_preview"] and state["person_follow_enabled"] == automatic)
+            return state["person_follow_start_ns"]
+        finally:
+            node.destroy_timer(heartbeat)
+
+    try:
+        wait_for(lambda: web.service_is_ready() and radio.service_is_ready() and state
+                 and health.get_subscription_count() and alive.get_subscription_count()
+                 and slot.get_subscription_count() and commands.get_subscription_count(), timeout=15)
+        assert state["backend"] == "mock"
+        mode("person_follow_preview", accepted=False)
+        enter(False)
+        enter(True)
+        if scenario == "supervisor":
+            supervisor.cancel()
+            health.publish(Bool(data=False))
+            wait_for(lambda: not state["person_follow_enabled"])
+            assert state["person_follow_preview"] and not state["person_follow_start_ns"]
+            mode("person_follow", accepted=False)
+            supervisor.reset()
+            health.publish(Bool(data=True))
+            enter(True)
+            supervisor.cancel()
+            wait_for(lambda: not state["person_follow_preview"], timeout=3)
+            assert not state["person_follow_enabled"]
+            return
+        if scenario == "handoff":
+            previous = state["person_follow_start_ns"]
+            frames = node.create_timer(0.05, lambda: slot.publish(Int32(data=11)))
+            slot.publish(Int32(data=11))
+            wait_for(lambda: state["control_source"] == "sbus" and not state["person_follow_enabled"])
+            mode("person_follow", radio)
+            wait_for(lambda: state["person_follow_enabled"])
+            current = state["person_follow_start_ns"]
+            assert current > previous
+            # The previous owner can keep timestamping its cached target until
+            # the next status tick. A fresh stamp alone must not grant motion.
+            accepted = send_velocity(current)
+            wait_for(lambda: state["person_follow_command_ns"] == accepted)
+            # Separate status cycles so the depth-one subscriber sees each invalid input.
+            for session, age_ns in ((previous, 0), (current, 260_000_000), (current, -1)):
+                assert send_velocity(session, age_ns) > accepted
+                state.clear()
+                wait_for(lambda: bool(state))
+                assert state["person_follow_command_ns"] == accepted
+            node.destroy_timer(frames)
+            wait_for(lambda: not state["person_follow_enabled"], timeout=0.85)
+            assert state["control_source"] == "sbus" and not state["person_follow_preview"]
+            mode("stand", accepted=False)
+            mode("person_follow", radio, accepted=False)
+            wait_for(lambda: state["control_source"] == "web")
+            frames = node.create_timer(0.05, lambda: slot.publish(Int32(data=11)))
+            wait_for(lambda: state["control_source"] == "sbus")
+            mode("person_follow", radio)
+            wait_for(lambda: state["person_follow_enabled"])
+            busy.publish(Bool(data=True))
+            wait_for(lambda: state["person_follow_navigation_busy"] and not state["person_follow_preview"])
+            assert not state["person_follow_enabled"] and state["person_follow_start_ns"] == 0
+            mode("person_follow", radio, accepted=False)
+            busy.publish(Bool(data=False))
+            wait_for(lambda: not state["person_follow_navigation_busy"])
+            assert not state["person_follow_enabled"] and not state["person_follow_preview"]
+            slot.publish(Int32(data=11))
+            mode("person_follow", radio)
+            wait_for(lambda: state["person_follow_enabled"])
+            node.destroy_timer(frames)
+            slot.publish(Int32(data=9))
+            wait_for(lambda: not state["person_follow_enabled"])
+            slot.publish(Int32(data=4))
+            wait_for(lambda: state["control_source"] == "web")
+            return
+        if scenario == "navigation":
+            enter(False)
+            busy.publish(Bool(data=True))
+            wait_for(lambda: state["person_follow_navigation_busy"] and not state["person_follow_preview"])
+            busy.publish(Bool(data=False))
+            wait_for(lambda: not state["person_follow_navigation_busy"])
+            enter(False)
+            enter(True)
+            mode("navigation")
+            wait_for(lambda: state["navigation_enabled"] and not state["person_follow_preview"])
+            assert not state["person_follow_enabled"]
+            mode("person_follow_preview", accepted=False)
+            return
+        session = state["person_follow_start_ns"]
+        # Cover both a negative web heartbeat and complete browser silence.
+        alive.publish(Bool(data=False))
+        wait_for(lambda: state["light_fault"] == "web_no_data")
+        assert state["person_follow_enabled"] and state["person_follow_start_ns"] == session
+        mode("person_follow_preview")
+        wait_for(lambda: not state["person_follow_enabled"])
+        mode("person_follow", accepted=False)
+        session = enter(True)
+        wait_for(lambda: state["light_fault"] == "web_no_data")
+        assert state["person_follow_enabled"] and state["person_follow_start_ns"] == session
+        deadline = time.monotonic() + 0.7
+        while time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+            assert state["person_follow_enabled"] and state["person_follow_start_ns"] == session
+        frames = node.create_timer(0.05, lambda: slot.publish(Int32(data=11)))
+        wait_for(lambda: state["control_source"] == "sbus" and not state["person_follow_enabled"])
+        mode("person_follow", radio)
+        wait_for(lambda: state["person_follow_enabled"])
+        node.destroy_timer(frames)
+        slot.publish(Int32(data=9))
+        wait_for(lambda: not state["person_follow_enabled"])
+    finally:
+        node.destroy_timer(supervisor)
+        if child.poll() is None:
+            child.send_signal(signal.SIGINT)
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+if __name__ == "__main__":
+    check_navigation_guard()
+    rclpy.init(args=[])
+    try:
+        for scenario in ("supervisor", "handoff", "navigation", "browser"):
+            control = rclpy.create_node("follow_control_test")
+            try:
+                check(control, sys.argv[1], sys.argv[2], scenario)
+                print(f"PASS: {scenario}")
+            finally:
+                control.destroy_node()
+    finally:
+        rclpy.try_shutdown()

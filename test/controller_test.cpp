@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "controller.hpp"
+#include "follow_limits.hpp"
 #include "policy.hpp"
 #include "support.hpp"
 #include <filesystem>  // NOLINT(build/c++17)
@@ -447,6 +448,61 @@ int main() {
         brake(c.tick(fresh(4.14), at(4.14)));
     }
 
+    // A stalled follower cannot keep accelerating on an expired observation.
+    {
+        go2::Controller c(test_controller_config());
+        stand(c);
+        assert(c.set_mode(Mode::kWalk, fresh(2), at(2)).accepted);
+        const auto deadline = at(2.25);
+        c.set_velocity({1.F, .3F, .5F}, at(2.18), deadline);
+        c.prepare_policy(fresh(2.18), at(2.18));
+        c.set_velocity({1.F, .3F, .5F}, at(2.22), deadline);
+        auto request = c.prepare_policy(fresh(2.22), at(2.22));
+        assert(request && request->observation[6] > 0 && request->observation[8] > 0);
+        const auto before = request->observation;
+        request = c.prepare_policy(fresh(2.25), deadline);
+        assert(request);
+        for (int i = 6; i <= 8; ++i) near(request->observation[i], before[i]);
+        request = c.prepare_policy(fresh(2.27), at(2.27));
+        assert(request && request->observation[6] > 0 && request->observation[6] < before[6]);
+        request = c.prepare_policy(fresh(2.31), at(2.31));
+        assert(request);
+        for (int i = 6; i <= 8; ++i) near(request->observation[i], 0.F);
+    }
+
+    // 9 Hz depth, 25 Hz commands and 50 Hz inference drift in and out of phase.
+    // A still-valid replacement arrives on every command tick in this trace.
+    {
+        using std::chrono_literals::operator""ms;
+        using std::chrono_literals::operator""s;
+        go2::Controller c(test_controller_config());
+        stand(c);
+        assert(c.set_mode(Mode::kWalk, fresh(2), at(2)).accepted);
+        const auto start = at(2.2);
+        for (auto t = 0ms; t < 10s; t += 20ms) {
+            const auto now = start + t;
+            if (t % go2::follow::kCommandPeriod == 0ms) {
+                const auto observation = now - 135ms - (t % 111ms);
+                c.set_velocity({.6F, 0.F, 0.F}, now, observation + go2::follow::kVisionTimeout);
+            }
+            const auto request = c.prepare_policy(fresh(2.2 + t.count() * .001), now);
+            assert(request);
+            if (t >= 500ms) near(request->observation[6], .6F);
+        }
+        // A missing image requests zero. Brake immediately, retaining the ramp for recovery.
+        c.set_velocity({}, start + 10s, start + 10s);
+        auto request = c.prepare_policy(fresh(12.2), start + 10s);
+        assert(request);
+        near(request->observation[6], .48F);
+        c.set_velocity({.6F, 0.F, 0.F}, start + 10040ms, start + 10150ms);
+        request = c.prepare_policy(fresh(12.24), start + 10040ms);
+        assert(request);
+        near(request->observation[6], .6F);
+        request = c.prepare_policy(fresh(12.55), start + 10350ms);
+        assert(request);
+        near(request->observation[6], 0.F);
+    }
+
     // Check acceleration, direction changes and timeout at the terrain policy input.
     {
         go2::Controller c(test_controller_config());
@@ -727,6 +783,7 @@ int main() {
     }
     for (const auto &[name, mode] : std::vector<std::pair<const char *, Mode>>{
             {"navigation", Mode::kWalk}, {"ai_agent", Mode::kWalk}, {"walk", Mode::kWalk},
+            {"person_follow", Mode::kWalk},
             {"supermimic_rough", Mode::kSuperMimicRough},
             {"rollover", Mode::kRollover}, {"crouch", Mode::kCrouch}, {"wave", Mode::kWave},
             {"sit", Mode::kSit}, {"terrain", Mode::kTerrain}, {"forward_jump", Mode::kForwardJump}})

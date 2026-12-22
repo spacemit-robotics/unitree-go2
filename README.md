@@ -144,6 +144,7 @@ B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
 | 低 | 中 | 招手 |
 | 低 | 高 | 坐下 |
 | 中 | 低 | 网页控制，无需按 C |
+| 中 | 中 | 导航（第 5 档），接收 `/cmd_vel` |
 | 中 | 高 | [AI 档，交给 Omni Agent 控制](docs/omni-agent.md#交接控制权) |
 | 高 | 低 | 前跳 |
 | 高 | 高 | 平地行走 |
@@ -200,6 +201,9 @@ m
 
 摄像头预览需要 FFmpeg 和 [MediaMTX riscv64](https://github.com/Fitz8863/spacemit-mediamtx/releases/tag/v1.20.1-riscv64)，
 将 `mediamtx` 放入 `/usr/local/bin/`。
+
+[可选的双目跟随](docs/usage.md#双目跟随可选)使用 SpacemiT 的双目 SDK 和 WebRTC 网关。
+按说明运行 `python3 scripts/download_models_go2.py --follow` 下载并校验检测与跟踪权重。
 
 ## 许可
 

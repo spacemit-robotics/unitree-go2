@@ -75,6 +75,9 @@ struct SbusTeleopTestAccess {
             frame.channels[4] = (group % 3) * RC_RECEIVER_CHANNEL_MAX / 2;  // E
             assert(teleop->selected_slot(frame) == slot);
             assert(teleop->mode_for_slot(slot) == modes[slot - 1]);
+            teleop->person_follow_enabled_ = true;
+            assert(teleop->mode_for_slot(slot) == (slot == 11 ? "person_follow" : modes[slot - 1]));
+            teleop->person_follow_enabled_ = false;
         }
     }
 };

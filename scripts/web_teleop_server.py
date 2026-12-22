@@ -50,6 +50,8 @@ MODES = {
     "rollover": "rollover",
     "navigation": "navigation",
     "ai_agent": "ai_agent",
+    "person_follow_preview": "person_follow_preview",
+    "person_follow": "person_follow",
 }
 # Accept the largest command envelope used by the current policies.  The
 # browser chooses the mode-specific envelope, and the controller applies the
@@ -157,7 +159,7 @@ class WebControl:
                         self.node.set_velocity(axes)
                     if channel.readyState == "open" and channel.bufferedAmount < 4096:
                         channel.send(json.dumps({"seq": sequence, "connected": ready,
-                                                 "control_source": source}))
+                                                 "control_source": source, "follow": self.node.follow_overlay()}))
                 except (ValueError, TypeError) as exc:
                     self.node.get_logger().warning(f"Invalid WebRTC command: {exc}")
 
@@ -424,6 +426,10 @@ class Go2WebNode(Node):
             "control_source": "web",
             "sbus_connected": False,
             "sbus_slot": 0,
+            "person_follow_available": False,
+            "person_follow_enabled": False,
+            "person_follow_preview": False,
+            "person_follow_navigation_busy": False,
         }
         self._last_mode: str | None = None
         self._status_received_at = 0.0
@@ -435,8 +441,24 @@ class Go2WebNode(Node):
         self.status_sub = self.create_subscription(
             String, "/go2/status", self.update_lights, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         )
+        follow = self.declare_parameter("person_follow_enabled", False).value
+        self._follow_overlay = None
+        self._follow_frame_at = 0.0
+        self._follow_error = ""
+        self._follow_hint = ""
+        self._follow_avoid = False
+        self.eis_pub = None
+        self._eis_active = False
+        self._eis_requested = True
+        if follow:
+            if os.getenv("GO2_FOLLOW_EIS") == "true":
+                self.eis_pub = self.create_publisher(
+                    Bool, "/go2/person_follow/eis", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.create_subscription(String, "/go2/person_follow/error", self.follow_error, 1)
+            topic = "preview_status" if self.eis_pub else "status"
+            self.create_subscription(String, "/go2/person_follow/" + topic, self.follow_status, 1)
         self.mode_client = self.create_client(
-            SetMode, "/go2/set_mode_web" if self.shared_control else "/go2/set_mode"
+            SetMode, "/go2/set_mode_web" if self.shared_control or follow else "/go2/set_mode"
         )
         self.velocity_pub = self.create_publisher(
             Twist, "/cmd_vel_web" if self.shared_control else "/cmd_vel_direct", 10
@@ -482,13 +504,14 @@ class Go2WebNode(Node):
             velocity = self._velocity if age is not None and age <= COMMAND_TIMEOUT else (0.0, 0.0, 0.0)
             navigation = self._navigation_enabled
             ai_agent = self._ai_agent_enabled
+            following = self._lights["person_follow_enabled"]
             web_control = not self.shared_control or self._lights["control_source"] != "sbus"
         self.alive_pub.publish(Bool(data=age is not None and age <= COMMAND_TIMEOUT))
         # During navigation / AI-agent, go2_node forwards the external
         # `/cmd_vel` / `/cmd_vel_ai` stream to `/cmd_vel_direct`.  Suppress the
         # web joystick stream so it cannot race the external command on the
         # robot input topic.
-        if not web_control or ((navigation or ai_agent) and not force):
+        if following or not web_control or ((navigation or ai_agent) and not force):
             return
         message = Twist()
         message.linear.x, message.linear.y, message.angular.z = velocity
@@ -509,6 +532,12 @@ class Go2WebNode(Node):
             if any(type(state.get(key, value)) is not type(value) for key, value in self._lights.items()):
                 return
             previous_control = self._lights["control_source"]
+            if state.get("person_follow_preview") != self._lights.get("person_follow_preview"):
+                self._follow_overlay, self._follow_frame_at, self._follow_error = None, 0.0, ""
+                self._follow_hint = ""
+                self._follow_avoid = False
+            if state.get("person_follow_enabled") != self._lights.get("person_follow_enabled"):
+                self._velocity = (0.0, 0.0, 0.0)
             for key in self._lights:
                 if key in state:
                     self._lights[key] = state[key]
@@ -517,6 +546,97 @@ class Go2WebNode(Node):
             self._navigation_enabled = navigation
             self._ai_agent_enabled = ai_agent
             self._status_received_at = time.monotonic()
+
+    def follow_status(self, message: String) -> None:
+        try:
+            data = json.loads(message.data)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        if not data.get("fresh"):
+            hint = "画面延迟过高"
+        elif data.get("depth_fresh") is False:
+            hint = "等待双目深度"
+        elif not data.get("people"):
+            hint = "等待人物进入画面"
+        elif not data.get("people_with_depth"):
+            hint = "未获得有效的人体深度"
+        elif not data.get("locked"):
+            hint = "等待目标锁定"
+        else:
+            hint = "已锁定目标"
+        with self._lock:
+            if self._lights["person_follow_preview"]:
+                self._follow_avoid = data.get("local_avoid") is True and data.get("depth_fresh") is True
+                if self._follow_avoid and self._lights.get("person_follow_enabled"):
+                    hint = {
+                        "blocked": "前方受阻", "unknown": "前方深度不足", "brake": "减速",
+                        "arc_left": "向左绕行", "arc_right": "向右绕行", "pass": "通过障碍",
+                        "step_left": "向左侧移", "step_right": "向右侧移", "pivot": "原地转向",
+                        "return_arc": "返回跟随路径", "escape_left": "向左转离", "escape_right": "向右转离",
+                        "retreat": "正在后退，注意后方", "retreat_turn": "后退转向，注意后方",
+                    }.get(data.get("detour"), hint)
+                self._follow_hint = hint
+                stamp = data.get("stamp_ns")
+                boxes = data.get("boxes")
+                if isinstance(stamp, int) and isinstance(boxes, list):
+                    age = (time.time_ns() - stamp) / 1e9
+                    if data.get("fresh") and -0.1 <= age < 0.25:
+                        self._eis_active = data.get("eis_active") is True
+                        self._follow_error = ""
+                        self._follow_frame_at = time.monotonic() - max(age, 0)
+                        self._follow_overlay = {"stamp": str(stamp), "boxes": boxes[:12]}
+
+    def follow_error(self, message: String) -> None:
+        with self._lock:
+            if self._lights["person_follow_preview"]:
+                self._follow_overlay = None
+                self._follow_avoid = False
+                self._follow_error = message.data
+
+    def follow_overlay(self):
+        with self._lock:
+            if not self._lights["person_follow_preview"] or not self._follow_overlay:
+                return None
+            age = time.monotonic() - self._follow_frame_at
+            if not 0 <= age < 0.25:
+                return None
+            return {**self._follow_overlay, "ttl_ms": int((0.25 - age) * 1000)}
+
+    def follow_video(self, payload):
+        if not isinstance(payload, dict):
+            raise CommandError("invalid video request")
+        session = payload.get("close")
+        if session is not None:
+            if not isinstance(session, str) or len(session) != 32 or any(c not in "0123456789abcdef" for c in session):
+                raise CommandError("invalid WHEP session")
+        else:
+            with self._lock:
+                if not self._lights["person_follow_preview"]:
+                    return 409, {"error": "请先打开跟随画面"}
+            if not isinstance(payload.get("sdp"), str):
+                raise CommandError("missing video offer")
+        # Only signal the local SDK endpoint. The H.264 media goes directly to the browser.
+        client = HTTPConnection("127.0.0.1", 8896, timeout=6)
+        try:
+            if session:
+                client.request("DELETE", "/whep/" + session)
+            else:
+                client.request("POST", "/whep", payload["sdp"].encode(), {"Content-Type": "application/sdp"})
+            response = client.getresponse()
+            body = response.read(65536).decode(errors="replace")
+            if session:
+                if response.status in (200, 204, 404, 410):
+                    return 200, {"ok": True}
+                return 503, {"error": "视频会话释放失败，请重试"}
+            if response.status != 201:
+                return response.status, {"error": body}
+            return 200, {"sdp": body, "session": response.getheader("Location", "").split("/")[-1]}
+        except (OSError, HTTPException):
+            return 503, {"error": "等待跟随视频服务"}
+        finally:
+            client.close()
 
     def toggle_light(self) -> dict[str, Any]:
         if not self.light_client.service_is_ready():
@@ -557,6 +677,13 @@ class Go2WebNode(Node):
         with self._lock:
             if self.shared_control and self._lights["control_source"] == "sbus":
                 return {"accepted": False, "message": "遥控器控制中；切到4号位或关闭遥控器后使用网页"}
+            if requested in ("person_follow", "person_follow_preview"):
+                if not self._lights.get("person_follow_available"):
+                    return {"accepted": False, "message": "双目跟随未启用"}
+                if requested == "person_follow" and (not self._lights["person_follow_preview"]
+                        or not self._follow_overlay or not self._follow_avoid
+                        or time.monotonic() - self._follow_frame_at >= 0.25):
+                    return {"accepted": False, "message": "请先打开跟随画面并等待双目就绪"}
         mode = MODES[requested]
         if not self.mode_client.wait_for_service(timeout_sec=0.2):
             result = {"accepted": False, "message": "/go2/set_mode service is not available"}
@@ -583,6 +710,8 @@ class Go2WebNode(Node):
             if result.get("accepted"):
                 self._navigation_enabled = requested == "navigation"
                 self._ai_agent_enabled = requested == "ai_agent"
+                if requested in ("person_follow", "person_follow_preview"):
+                    self._velocity = (0.0, 0.0, 0.0)
         if mode in ("passive", "passive_direct", "crouch", "stand") or requested in ("navigation", "ai_agent"):
             self.stop()
         return result
@@ -618,6 +747,14 @@ class Go2WebNode(Node):
                 "last_accepted": self._last_result["accepted"],
                 "last_message": self._last_result["message"],
                 "camera": camera,
+                "person_follow_error": self._follow_error,
+                "eis_available": self.eis_pub is not None,
+                "eis_enabled": self._eis_requested,
+                "eis_active": self._eis_active and time.monotonic() - self._follow_frame_at < 0.25,
+                "person_follow_hint": self._follow_hint,
+                "person_follow_local_avoid": self._follow_avoid and time.monotonic() - self._follow_frame_at < 0.25,
+                "person_follow_ready": bool(self._follow_overlay) and self._follow_avoid
+                and time.monotonic() - self._follow_frame_at < 0.25,
                 "control_transport": "webrtc",
                 "navigation_enabled": self._navigation_enabled,
                 "ai_agent_enabled": self._ai_agent_enabled,
@@ -687,7 +824,7 @@ class Go2WebNode(Node):
                 robot, suffix = parts[3:]
                 allowed = {
                     "status", "command", "stop", "light/toggle", "rtc/offer", "mode",
-                    "camera/status", "camera/toggle",
+                    "camera/status", "camera/toggle", "follow/video", "follow/eis",
                 }
                 if suffix not in allowed:
                     self.send_json(404, {"error": "unknown robot API"})
@@ -699,7 +836,8 @@ class Go2WebNode(Node):
                 if endpoint is None:
                     self.send_json(503, {"error": "robot is not connected to this network"})
                     return None
-                connection = HTTPConnection(*endpoint, timeout=8 if suffix in {"rtc/offer", "camera/toggle"} else 4)
+                timeout = 8 if suffix in {"rtc/offer", "camera/toggle", "follow/video"} else 4
+                connection = HTTPConnection(*endpoint, timeout=timeout)
                 headers = {"X-Go2-Robot": robot, "X-Go2-Application": APPLICATION_ID,
                            "Content-Type": "application/json"}
                 headers_sent = False
@@ -769,6 +907,18 @@ class Go2WebNode(Node):
                         self.send_json(503, {"error": "robot controller is not running"})
                         return
                     payload = self.body()
+                    if path == "/api/follow/eis":
+                        if (node.eis_pub is None or not isinstance(payload, dict)
+                                or type(payload.get("enabled")) is not bool):
+                            raise CommandError("invalid preview stabilization request")
+                        with node._lock:
+                            node._eis_requested = payload["enabled"]
+                            node.eis_pub.publish(Bool(data=node._eis_requested))
+                        self.send_json(200, {"enabled": payload["enabled"]})
+                        return
+                    if path == "/api/follow/video":
+                        self.send_json(*node.follow_video(payload))
+                        return
                     if path == "/api/rtc/offer":
                         try:
                             answer = node.control.answer(payload)
@@ -788,6 +938,8 @@ class Go2WebNode(Node):
                         with node._lock:
                             source = node._lights["control_source"] if node.shared_control else "web"
                         ack = {"application": APPLICATION_ID, "robot": node.robot, "control_source": source}
+                        if node._lights.get("person_follow_preview"):
+                            ack["follow"] = node.follow_overlay()
                         if source == "sbus":
                             node.set_velocity((0.0, 0.0, 0.0))
                             self.send_json(200, {**ack, "accepted": False, "axes": [0., 0., 0.],

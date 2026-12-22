@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "controller.hpp"
+#include "follow_limits.hpp"
 #include "policy.hpp"
 #include <algorithm>
 #include <cmath>
@@ -265,7 +266,7 @@ Mode parse_mode(const std::string &value) {
         return Mode::kCrouch;
     if (value == "stand")
         return Mode::kStand;
-    if (value == "walk" || value == "navigation" || value == "ai_agent")
+    if (value == "walk" || value == "navigation" || value == "ai_agent" || value == "person_follow")
         return Mode::kWalk;
     if (value == "wave")
         return Mode::kWave;
@@ -545,16 +546,21 @@ Commands Controller::remember(Commands commands) {
     return commands;
 }
 
-void Controller::set_velocity(VelocityCommand command, TimePoint now) {
+void Controller::set_velocity(VelocityCommand command, TimePoint now, TimePoint valid_until) {
     if (!std::isfinite(command.vx) || !std::isfinite(command.vy) || !std::isfinite(command.yaw)) {
         throw std::invalid_argument("velocity command contains NaN or infinity");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     velocity_ = command;
     velocity_at_ = now;
+    velocity_deadline_ = valid_until;
 }
 
 VelocityCommand Controller::ramp_velocity(VelocityCommand target, TimePoint now) {
+    // A 50 Hz policy tick can fall between depth expiry and the next 25 Hz follow
+    // command. Allow braking but no further acceleration in that interval.
+    const bool expired = now >= velocity_deadline_;
+    if (expired && now - velocity_at_ >= follow::kCommandPeriod) target = {};
     // The source command can arrive at either 20 Hz (web) or 50 Hz (SBUS), so
     // slew against elapsed steady-clock time rather than assuming a producer
     // period.  A bounded dt prevents a delayed callback from creating a jump.
@@ -562,9 +568,9 @@ VelocityCommand Controller::ramp_velocity(VelocityCommand target, TimePoint now)
     const VelocityCommand bounded_target{
         std::clamp(target.vx, spec.vx_lo, spec.vx_hi), std::clamp(target.vy, spec.vy_lo, spec.vy_hi),
         std::clamp(target.yaw, spec.yaw_lo, spec.yaw_hi)};
-    const double linear_acceleration = config_.move_linear_acceleration;
+    const double linear_acceleration = expired ? 0.0 : config_.move_linear_acceleration;
     const double linear_deceleration = config_.move_linear_deceleration;
-    const double yaw_acceleration = config_.move_yaw_acceleration;
+    const double yaw_acceleration = expired ? 0.0 : config_.move_yaw_acceleration;
     const double yaw_deceleration = config_.move_yaw_deceleration;
     if (ramped_velocity_at_ == TimePoint{} || now < ramped_velocity_at_) {
         ramped_velocity_ = {};
@@ -1106,14 +1112,14 @@ std::optional<PolicyRequest> Controller::prepare_policy(const RobotState &s, Tim
 VelocityCommand Controller::policy_command(TimePoint now) {
     if (passive_after_exit_)
         return {};
-    const bool command_fresh =
-        velocity_at_ != TimePoint{} && now >= velocity_at_ && seconds(now - velocity_at_) <= config_.command_timeout;
-    if (command_fresh && walking_mode(mode_))
+    const bool producer_fresh = velocity_at_ != TimePoint{} && now >= velocity_at_ &&
+        seconds(now - velocity_at_) <= config_.command_timeout;
+    if (producer_fresh && walking_mode(mode_))
         return ramp_velocity(velocity_, now);
     // A stale producer drops the input to zero and restarts its ramp after reconnecting.
     ramped_velocity_ = {};
     ramped_velocity_at_ = {};
-    return command_fresh ? velocity_ : VelocityCommand{};
+    return producer_fresh && now < velocity_deadline_ ? velocity_ : VelocityCommand{};
 }
 
 bool Controller::policy_phase_ready(const RobotState &s, TimePoint now) {
