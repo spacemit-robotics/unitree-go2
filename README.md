@@ -202,8 +202,7 @@ m
 摄像头预览需要 FFmpeg 和 [MediaMTX riscv64](https://github.com/Fitz8863/spacemit-mediamtx/releases/tag/v1.20.1-riscv64)，
 将 `mediamtx` 放入 `/usr/local/bin/`。
 
-[可选的双目跟随](docs/usage.md#双目跟随可选)使用 SpacemiT 的双目 SDK 和 WebRTC 网关。
-按说明运行 `python3 scripts/download_models_go2.py --follow` 下载并校验检测与跟踪权重。
+普通目标可按[双目跟随](docs/usage.md#双目跟随可选)单独构建。Go2 Agent 整机目标已包含跟随和权重，见[语音开启和退出跟随](docs/omni-agent.md#人员跟随)。
 
 ## 许可
 

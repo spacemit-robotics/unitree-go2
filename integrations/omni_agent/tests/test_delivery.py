@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -46,6 +47,55 @@ class DeliveryTests(unittest.TestCase):
         judge["model_id"] = "laya-multilingual-v1"
         with self.assertRaisesRegex(ValueError, "pinned"):
             app.validate(self.site, self.voice, self.body)
+
+    def test_las2_offline_requires_verified_local_file(self):
+        script = self.prefix / "download_navigation_models.sh"
+        script.touch()
+        directory = self.prefix / "models/vision"
+        model = directory / "LAS2_M_288x384.fp16.onnx"
+        with mock.patch.object(app, "run") as run:
+            with self.assertRaisesRegex(ValueError, "Missing offline LAS2"):
+                app.prepare_las2(script, directory, offline=True)
+            run.assert_not_called()
+            directory.mkdir(parents=True)
+            model.write_bytes(b"wrong")
+            run.side_effect = subprocess.CalledProcessError(1, "verify")
+            with self.assertRaises(subprocess.CalledProcessError):
+                app.prepare_las2(script, directory, offline=True)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(model.read_bytes(), b"wrong")
+            self.assertEqual(list(directory.iterdir()), [model])
+
+    def test_las2_uses_one_shared_verified_copy_and_keeps_failed_download_private(self):
+        script = self.prefix / "download_navigation_models.sh"
+        script.touch()
+        directory = self.prefix / "models/vision"
+        directory.mkdir(parents=True)
+        model = directory / "LAS2_M_288x384.fp16.onnx"
+        model.write_bytes(b"old")
+
+        def verify(*args, env):
+            self.assertEqual(args, ("bash", script, "--las2-only"))
+            cache = Path(env["HOME"]) / ".cache/models/vision" / model.name
+            if cache.exists():
+                self.assertTrue(cache.samefile(model))
+                if cache.read_bytes() == b"ok":
+                    return
+                raise subprocess.CalledProcessError(1, "verify")
+            cache.write_bytes(data)
+            if data != b"ok":
+                raise subprocess.CalledProcessError(1, "download")
+
+        with mock.patch.object(app, "run", side_effect=verify):
+            data = b"partial"
+            with self.assertRaises(subprocess.CalledProcessError):
+                app.prepare_las2(script, directory, offline=False)
+            self.assertEqual(model.read_bytes(), b"old")
+            data = b"ok"
+            app.prepare_las2(script, directory, offline=False)
+            app.prepare_las2(script, directory, offline=True)
+            self.assertEqual(model.read_bytes(), b"ok")
+            self.assertEqual(list(directory.iterdir()), [model])
 
     def test_offline_http_dependency_is_pinned(self):
         data = b"verified wheel"

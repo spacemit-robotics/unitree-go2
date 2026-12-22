@@ -362,6 +362,7 @@ Node::Node() : rclcpp::Node("go2") {
             if (input_source_ == "any" && msg->data == 4 && previous_slot != 4) {
                 const bool navigation = navigation_mode_.exchange(false);
                 const bool ai_agent = ai_agent_mode_.exchange(false);
+                agent_ticket_ = 0;
                 if (navigation || ai_agent) {
                     controller_->set_velocity({}, sbus_slot_at_);
                     direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
@@ -399,7 +400,8 @@ Node::Node() : rclcpp::Node("go2") {
         "/cmd_vel_ai", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
             const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
-            if (!ai_agent_mode_.load(std::memory_order_relaxed)) return;
+            if (!ai_agent_mode_.load(std::memory_order_relaxed) || follow_source_.load() != FollowSource::kNone)
+                return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "AI智能体速度指令无效，已忽略");
                 return;
@@ -431,32 +433,15 @@ Node::Node() : rclcpp::Node("go2") {
                 const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
                 const auto received = SteadyClock::now();
                 update_input_control(received);
-                if (follow_source_.load() == FollowSource::kNone ||
-                    controller_->status().protective_crouch || msg->header.stamp.sec <= 0 ||
-                    msg->header.stamp.nanosec >= 1000000000U) return;
-                const auto stamp = rclcpp::Time(msg->header.stamp);
-                if (msg->start_ns <= 0 || msg->start_ns != follow_start_ns_.load() ||
-                    stamp.nanoseconds() < msg->start_ns || stamp.nanoseconds() <= follow_command_ns_.load()) return;
-                const auto age = (get_clock()->now() - stamp).to_chrono<std::chrono::nanoseconds>();
-                if (age.count() < 0 || age >= follow::kVisionTimeout || !std::isfinite(msg->twist.linear.x) ||
-                    !std::isfinite(msg->twist.linear.y) || !std::isfinite(msg->twist.angular.z)) return;
-                // Convert once to the control loop's steady clock. Retransmission cannot renew old depth.
-                const auto sent = received - age;
-                auto deadline = received;
-                if (msg->observation_ns != 0) {
-                    if (msg->observation_ns < msg->start_ns || msg->observation_ns > stamp.nanoseconds()) return;
-                    deadline = sent - std::chrono::nanoseconds(stamp.nanoseconds() - msg->observation_ns)
-                        + follow::kVisionTimeout;
-                    if (deadline <= received) return;
-                } else if (msg->twist.linear.x != 0 || msg->twist.linear.y != 0 || msg->twist.angular.z != 0) {
-                    return;
-                }
-                follow_command_ns_ = stamp.nanoseconds();
-                controller_->set_velocity(
-                    {static_cast<float>(std::clamp(msg->twist.linear.x, -0.30, follow::kForward)),
-                        static_cast<float>(std::clamp(msg->twist.linear.y, -0.26, 0.26)),
-                        static_cast<float>(std::clamp(msg->twist.angular.z, -follow::kTurnRate, follow::kTurnRate))},
-                    sent, deadline);
+                const auto source = follow_source_.load();
+                if (source == FollowSource::kSbus || source == FollowSource::kWeb)
+                    apply_follow_velocity(*msg, received);
+            }, subscription_options);
+        agent_follow_sub_ = create_subscription<unitree_go2::msg::AgentFollow>(
+            "/go2/person_follow/agent", rclcpp::QoS(1),
+            [this](unitree_go2::msg::AgentFollow::ConstSharedPtr msg) {
+                const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
+                agent_follow(*msg);
             }, subscription_options);
     }
     const auto mode_callback = [this](const char* source) {
@@ -527,6 +512,9 @@ Node::Node() : rclcpp::Node("go2") {
                         navigation_mode_.exchange(navigation, std::memory_order_relaxed) != navigation;
                     const bool ai_agent_changed =
                         ai_agent_mode_.exchange(ai_agent, std::memory_order_relaxed) != ai_agent;
+                    // Even re-selecting AI invalidates outstanding follower grants.
+                    agent_ticket_ = ai_agent && person_follow_enabled_ ? get_clock()->now().nanoseconds() : 0;
+                    agent_stamp_ns_ = 0;
                     const bool follow_changed = follow_source_.exchange(follow_source) != follow_source;
                     const bool preview_changed = follow_preview_.exchange(preview || automatic) != (preview || automatic);
                     if (follow_changed) {
@@ -740,15 +728,91 @@ void Node::update_lights() {
     (void)apply_lights();
 }
 
+// All three paths run under control_input_mutex_. The agent never uses the raw
+// follower topic as a drive input; only commands checked by the body gate arrive here.
+void Node::apply_follow_velocity(const unitree_go2::msg::FollowVelocity& msg, TimePoint received) {
+    if (controller_->status().protective_crouch || msg.header.stamp.sec <= 0 ||
+        msg.header.stamp.nanosec >= 1000000000U) return;
+    const auto stamp = rclcpp::Time(msg.header.stamp);
+    if (msg.start_ns <= 0 || msg.start_ns != follow_start_ns_.load() ||
+        stamp.nanoseconds() < msg.start_ns || stamp.nanoseconds() <= follow_command_ns_.load()) return;
+    const auto age = (get_clock()->now() - stamp).to_chrono<std::chrono::nanoseconds>();
+    if (age.count() < 0 || age >= follow::kVisionTimeout || !std::isfinite(msg.twist.linear.x) ||
+        !std::isfinite(msg.twist.linear.y) || !std::isfinite(msg.twist.angular.z)) return;
+    // Convert once to the control loop's steady clock. Retransmission cannot renew old depth.
+    const auto sent = received - age;
+    auto deadline = received;
+    if (msg.observation_ns != 0) {
+        if (msg.observation_ns < msg.start_ns || msg.observation_ns > stamp.nanoseconds()) return;
+        deadline = sent - std::chrono::nanoseconds(stamp.nanoseconds() - msg.observation_ns)
+            + follow::kVisionTimeout;
+        if (deadline <= received) return;
+    } else if (msg.twist.linear.x != 0 || msg.twist.linear.y != 0 || msg.twist.angular.z != 0) {
+        return;
+    }
+    follow_command_ns_ = stamp.nanoseconds();
+    controller_->set_velocity(
+        {static_cast<float>(std::clamp(msg.twist.linear.x, -0.30, follow::kForward)),
+            static_cast<float>(std::clamp(msg.twist.linear.y, -0.26, 0.26)),
+            static_cast<float>(std::clamp(msg.twist.angular.z, -follow::kTurnRate, follow::kTurnRate))},
+        sent, deadline);
+}
+
+void Node::end_agent_follow(TimePoint now) {
+    // Invalidate a delayed start even when cancellation arrived first.
+    if (agent_ticket_ != 0) ++agent_ticket_;
+    agent_stamp_ns_ = 0;
+    if (follow_source_.load() != FollowSource::kAgent) return;
+    follow_source_ = FollowSource::kNone;
+    follow_preview_ = false;
+    follow_start_ns_ = 0;
+    follow_command_ns_ = 0;
+    controller_->set_velocity({}, now);
+    direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
+}
+
+void Node::agent_follow(const unitree_go2::msg::AgentFollow& request) {
+    const auto now = SteadyClock::now();
+    update_input_control(now);
+    if (!ai_agent_mode_ || request.ticket <= 0 || request.ticket != agent_ticket_) return;
+    if (!request.enable) {
+        end_agent_follow(now);
+        return;
+    }
+    const auto source = follow_source_.load();
+    const auto status = controller_->status();
+    if ((source != FollowSource::kNone && source != FollowSource::kAgent) ||
+        !follow_session_ok_ || navigation_busy_ || navigation_mode_ || calibration_active_ ||
+        status.protective_crouch || status.mode != Mode::kWalk) return;
+    const auto stamp = get_clock()->now().nanoseconds();
+    if (request.stamp_ns <= agent_stamp_ns_ || request.stamp_ns > stamp) return;
+    const auto age = std::chrono::nanoseconds(stamp - request.stamp_ns);
+    if (age >= follow::kVisionTimeout) return;
+    agent_stamp_ns_ = request.stamp_ns;
+    agent_deadline_ = now + follow::kVisionTimeout - age;
+    if (source == FollowSource::kNone) {
+        controller_->set_velocity({}, now);
+        follow_start_ns_ = stamp;
+        follow_command_ns_ = 0;
+        follow_source_ = FollowSource::kAgent;
+        follow_preview_ = true;
+    } else if (request.command.start_ns > 0) {
+        apply_follow_velocity(request.command, now);
+    }
+}
+
 void Node::update_input_control(TimePoint now) {
     const int slot = sbus_slot_.load();
     const bool sbus_fresh = sbus_slot_at_ != TimePoint{} &&
         seconds(now - sbus_slot_at_) <= sbus_connection_timeout_;
     const bool rc = input_source_ == "sbus" || (input_source_ == "any" && slot > 0 && slot != 4 && sbus_fresh);
-    const auto follow = follow_source_.load();
     // Loss of the onboard supervisor is independent of the browser connection.
     const bool session_lost = follow_session_at_ == TimePoint{} || seconds(now - follow_session_at_) > 1.5;
     if (session_lost) follow_session_ok_ = false;
+    if (follow_source_ == FollowSource::kAgent &&
+        (!ai_agent_mode_ || navigation_busy_ || !follow_session_ok_ || now >= agent_deadline_))
+        end_agent_follow(now);
+    const auto follow = follow_source_.load();
     const bool follow_finished = ((navigation_busy_ || session_lost) && follow_preview_.load()) ||
         (follow != FollowSource::kNone && !follow_session_ok_) ||
         (follow == FollowSource::kSbus && (slot != 11 || seconds(now - sbus_slot_at_) > sbus_frame_timeout_)) ||
@@ -823,6 +887,7 @@ void Node::control_tick() {
         (s.mode == Mode::kPassive && last_control_mode_ != Mode::kPassive));
     last_control_mode_ = s.mode;
     if (s.mode == Mode::kPassive || s.protective_crouch) {
+        agent_ticket_ = 0;
         follow_source_ = FollowSource::kNone;
         follow_preview_ = false;
         follow_start_ns_ = 0;
@@ -1013,6 +1078,9 @@ void Node::publish_status() {
         {"rollover_segments", status.rollover_segments},
         {"rollover_step", status.rollover_step}, {"rollover_step_running", status.rollover_step_running},
         {"person_follow_available", person_follow_enabled_},
+        {"person_follow_ready", follow_session_ok_.load()},
+        {"person_follow_agent", follow_source_.load() == FollowSource::kAgent},
+        {"person_follow_ticket", agent_ticket_.load()},
         {"person_follow_preview", follow_preview_.load()},
         {"person_follow_enabled", follow_source_.load() != FollowSource::kNone},
         {"person_follow_navigation_busy", navigation_busy_.load()},

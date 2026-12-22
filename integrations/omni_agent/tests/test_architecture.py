@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "go2_runtime"
-COMMANDS = {"set_mode", "send_velocity"}
-DRIVING_TOPICS = ("/cmd_vel", "/go2/set_mode")   # /cmd_vel 也查出 /cmd_vel_ai、/cmd_vel_direct
+COMMANDS = {"set_mode", "send_velocity", "send_follow"}
+DRIVING_TOPICS = ("/cmd_vel", "/go2/set_mode", "/go2/person_follow/agent")
 ALLOWED = {Path("safety/output.py"), Path("testport.py")}
 
 

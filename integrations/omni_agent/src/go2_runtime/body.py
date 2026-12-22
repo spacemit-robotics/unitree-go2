@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .actions.follow import FollowRunner
 from .actions.motion import LIMITS, MOVE_LIMITS, motion_runners
 from .actions.navigate import NavigateRunner, RelocalizeRunner
 from .actions.skills import HIGH, KEEPS_MOVING, POSTURES, SkillRunner, posture_of, skill_runners
@@ -118,6 +119,8 @@ class Body:
             if navigator is not None else []
         self.runners: dict[str, Any] = {r.capability_id: r for r in
                                         skill_runners(off=config.skills_off) + motion_runners() + navigation}
+        if hasattr(link, "send_follow"):
+            self.runners[FollowRunner.capability_id] = FollowRunner(link)
         self.armed_until = -math.inf                   # 操作员布防到什么时候（arm）：high 的能力只在这之前出现
         self.unavailable: dict[str, str] = {}          # capability_id → 下线的原因（测试口 capability.set）
         self.records: dict[str, dict[str, Any]] = {}
@@ -240,6 +243,8 @@ class Body:
             found.append(self.ownership_reason())
         if self.latch.latched:
             found.append("stop_latched")
+        if self.output.follow_pending() and not self.active():
+            found.append("follow_stop_unconfirmed")
         phase = self.ownership.phase(go2)
         if phase in ("running", "recovering") and not self.active():
             found.append("go2_" + phase)   # 别人发起的技能还在做、或者正在保护蹲下
@@ -259,7 +264,8 @@ class Body:
             "owned": self.ownership.owned, "ownership_reason": self.ownership_reason(),
             "ready": not issues, "issues": issues,
             "motion_ready": not blockers, "blockers": blockers,
-            "stopped": readiness.stopped(self.telemetry.snapshot(now), now) and not self.output.moving(),
+            "stopped": readiness.stopped(self.telemetry.snapshot(now), now) and not self.output.moving()
+                       and not self.output.follow_pending(),
             "posture": posture_of(go2 if self.ownership.fresh(go2, now) else None),   # 状态过期了就不知道
             "active_actions": [r["action_key"] for r in self.active()],
             "x": {"go2": None if go2 is None else go2.as_dict(self.ownership.reason(go2)),
@@ -665,7 +671,8 @@ class Body:
 
     def sources(self) -> list[str]:
         """登记的运动来源（S-2），停止按这个顺序逐个停；测试口 sources.list 读它。"""
-        return list(SOURCES) + (["navigation"] if self.navigation is not None else [])
+        return (list(SOURCES) + (["follow"] if FollowRunner.capability_id in self.runners else [])
+                + (["navigation"] if self.navigation is not None else []))
 
     def stop_navigation(self) -> int:
         """停导航这个运动来源：投递清目标（S-2、S-3），回请求序号，清没清掉看 navigation.confirmed()。
@@ -680,6 +687,8 @@ class Body:
         还持有目标或还在出速度（同样不看记录）。"""
         go2 = self.link.status()
         moving = ["velocity"] if self.output.moving() else []
+        if self.output.follow_pending():
+            moving.append("follow")
         if (any(isinstance(self.runners[r["capability_id"]], SkillRunner) for r in self.active())
                 or self._holding_motion(go2) or self._skill_running_on(go2)):
             moving.append("skill")

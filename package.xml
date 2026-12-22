@@ -59,6 +59,10 @@
     <system_depend option_key="enabled_integrations" option_value="omni_agent">python3-yaml</system_depend>
     <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-rclpy</system_depend>
     <system_depend option_key="enabled_integrations" option_value="omni_agent">ros-humble-nav-msgs</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="person_follow">ros-humble-tf2</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="person_follow">libopencv-dev</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="person_follow">golang-go</system_depend>
+    <system_depend option_key="enabled_integrations" option_value="person_follow">wget</system_depend>
   </export>
   <exec_depend>python3-yaml</exec_depend>
 </package>

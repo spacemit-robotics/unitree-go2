@@ -92,6 +92,7 @@ class RosGo2:
         from geometry_msgs.msg import Twist
         from std_msgs.msg import String
         from unitree_go2.srv import SetMode
+        from unitree_go2.msg import AgentFollow, FollowVelocity
         self.clock, self._lock, self._status = clock, threading.Lock(), None
         self.set_mode_timeout_s = float(set_mode_timeout_s)
         self.malformed = 0
@@ -105,7 +106,40 @@ class RosGo2:
         self._request_type, self._twist_type = SetMode.Request, Twist
         # Only the AI input. /cmd_vel belongs to the existing navigation controller.
         self._publishers = {'ai_agent': self.node.create_publisher(Twist, topics.ai_agent_velocity, 10)}
+        self._follow_type = AgentFollow
+        self._follow_sample = None
+        self._follow_pub = self.node.create_publisher(AgentFollow, '/go2/person_follow/agent', 1)
+        self._follow_sub = self.node.create_subscription(
+            FollowVelocity, '/go2/person_follow/cmd_vel', self._on_follow,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self._executor = _spin_in_thread(self.node, 'rclpy-go2')
+
+    def _on_follow(self, msg):
+        self._follow_sample = msg
+
+    def follow_sample(self, session):
+        msg = self._follow_sample
+        if not session or msg is None or msg.start_ns != session:
+            return None
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        observation = msg.observation_ns or stamp
+        if not session <= observation <= stamp:
+            return None
+        age = (self.node.get_clock().now().nanoseconds - observation) / 1e9
+        v = msg.twist
+        return msg, (v.linear.x, v.linear.y, v.angular.z), age
+
+    def send_follow(self, ticket, enable, sample=None, velocity=None):
+        # Never restamp the camera observation or the original velocity.
+        request = self._follow_type()
+        request.ticket, request.enable = ticket, enable
+        request.stamp_ns = self.node.get_clock().now().nanoseconds
+        if sample is not None:
+            command = request.command
+            command.header, command.start_ns = sample.header, sample.start_ns
+            command.observation_ns = sample.observation_ns
+            command.twist.linear.x, command.twist.linear.y, command.twist.angular.z = velocity
+        self._follow_pub.publish(request)
 
     def _on_status(self, msg):
         try:

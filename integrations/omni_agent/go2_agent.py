@@ -123,7 +123,34 @@ def voice_config(source, *, qwen=False):
     return voice
 
 
-def prepare(policies):
+def prepare_las2(script, directory, *, offline):
+    """Use VSLAM's pinned digest and downloader without depending on the build user's HOME."""
+    model = directory / "LAS2_M_288x384.fp16.onnx"
+    require(script.is_file(), f"Missing VSLAM downloader: {script}")
+    require(not model.is_symlink(), f"Refusing linked LAS2 weight: {model}")
+    require(not offline or model.is_file(), f"Missing offline LAS2 weight: {model}")
+    directory.mkdir(parents=True, exist_ok=True)
+    # The upstream script takes its destination from HOME and checks an existing
+    # file before any network access. Never let it overwrite an unverified asset.
+    with TemporaryDirectory(dir=directory) as tmp:
+        staged = Path(tmp) / ".cache/models/vision" / model.name
+        staged.parent.mkdir(parents=True)
+        cmd = ("bash", script, "--las2-only")
+        env = dict(os.environ, HOME=tmp)
+        if model.is_file():
+            os.link(model, staged)
+            try:
+                run(*cmd, env=env)
+                return
+            except subprocess.CalledProcessError:
+                if offline:
+                    raise
+                staged.unlink()
+        run(*cmd, env=env)
+        staged.replace(model)
+
+
+def prepare(policies, navigation_models=None):
     """Called by the Agent target after the native components have been installed."""
     wheels(SOURCE)
     require((SOURCE / "bin/voicekitd").is_file(), "Missing VoiceKit device build")
@@ -142,7 +169,12 @@ def prepare(policies):
                          archive=os.environ.get("GO2_AGENT_INTENT_ARCHIVE"))
     print(f"Verified Intent {judge['model_id']} in {model}", flush=True)
     command = [sys.executable, "-B", policies, "--output", SOURCE / "share/unitree_go2/policy"]
-    run(*command, *(["--check"] if offline else []))
+    if offline:
+        command.append("--check")
+    run(*command)
+    if navigation_models is not None:
+        run(*command, "--follow")
+        prepare_las2(navigation_models, SOURCE / "models/vision", offline=offline)
 
 
 def account(user):
@@ -599,7 +631,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     models.add_arguments(commands.add_parser("models", help="inspect and change the installed device models"))
-    commands.add_parser("prepare").add_argument("--policies", type=Path, required=True)
+    stage = commands.add_parser("prepare")
+    stage.add_argument("--policies", type=Path, required=True)
+    stage.add_argument("--navigation-models", type=Path)
     commands.add_parser("upgrade", help="replace a stopped installation from this SDK rootfs, keeping site settings")
     installer = commands.add_parser("install")
     installer.add_argument("--fast-only", action="store_true", help="local commands without a planner, map or camera")
@@ -619,7 +653,7 @@ def main():
         commands.add_parser(command)
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.policies)
+        prepare(args.policies, args.navigation_models)
         return
     if args.action == "status":
         enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", TARGET]).returncode == 0

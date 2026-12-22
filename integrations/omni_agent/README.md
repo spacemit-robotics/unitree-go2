@@ -7,7 +7,9 @@
 
 ## 从 Robotics SDK 安装
 
-在 K3 的 Bianbu 系统上使用 `go2-agent` 组。首次全量编译需要联网获取第三方源码及模型。按 SDK 要求准备依赖，使用与系统 Python 小版本一致的扩展和系统 ORT、SpaceMiT EP。
+在 K3 的 Bianbu 系统上同步完整的 `go2-agent` 组。首次全量编译需要联网获取第三方源码及模型。按 SDK 要求准备依赖，使用与系统 Python 小版本一致的扩展和系统 ORT、SpaceMiT EP。
+
+升级时一并更新 `components/omni_agent`、`application/ros2/unitree-go2` 和 `target`。旧版 Omni Agent 不识别本地确认和取消口令，混用时配置检查会失败。
 
 ```bash
 source build/envsetup.sh
@@ -16,7 +18,9 @@ m -j2
 sudo output/rootfs/bin/go2-agent install
 ```
 
-`m` 把已核验的运控策略、`laya-go2-pilot-q-v1`、两个 wheel、VoiceKit、适配器和配置放进 rootfs。已有离线压缩包时可在构建前设置 `GO2_AGENT_INTENT_ARCHIVE` 为包的绝对路径。若模型、策略和依赖 wheel 已在 staging 就绪，`GO2_AGENT_OFFLINE=1` 仅复用并校验它们。这个开关不影响编译器获取第三方源码，也不负责语音模型。
+`m` 准备 8 个运控模型、`laya-go2-pilot-q-v1`、YOLOv8n、AVTrack 和 LAS2。检测与跟踪权重随运控策略放在 `share/unitree_go2/policy/`，导航和[人员跟随](../../docs/omni-agent.md#人员跟随)共用 `models/vision/` 下的 LAS2。WebRTC 网关从同一份 VSLAM 源码构建，也可指定已编译的 `RTSP_PREVIEW_WEBRTC_GATEWAY_BINARY`。
+
+已有离线压缩包时可在构建前设置 `GO2_AGENT_INTENT_ARCHIVE` 为包的绝对路径。若模型、策略和依赖 wheel 已在 staging 就绪，`GO2_AGENT_OFFLINE=1` 仅复用并校验它们。这个开关不影响编译器获取第三方源码，也不负责语音模型。
 
 单独使用 Intent 时，`IntentEngine()` 仍默认下载通用的 `laya-multilingual-v1`。本目标通过 `[plugins.judge]` 显式选择 Go2 发布包。若要在已安装 SDK wheel 的环境中单独下载或复核，可执行以下命令。缓存放在当前用户的 `~/.cache/models/intent/`，与整机安装目录分开。
 
@@ -71,12 +75,7 @@ sudo output/rootfs/bin/go2-agent upgrade
 
 ### 启动地图导航
 
-`m` 已编译导航，`go2-agent start` 只启动交互服务。用运行导航的账号准备模型和现场数据。以下示例使用原生描述子地图，视觉地图与 PCT 规划图共用坐标系。其他地图的变换、建图和标定见[导航工作流](https://github.com/spacemit-robotics/ros2_spacemit_vslam/blob/main/src/navigation_bridge/navigation_workflow.md)。
-
-```bash
-cd ~/spacemit_robot/middleware/ros2/slam/spacemit-vslam
-bash tools/download_navigation_models.sh --las2-only
-```
+`m` 已编译导航并准备 LAS2，`go2-agent start` 只启动交互服务。先退出跟随，等双目相机释放。以下示例使用原生描述子地图，视觉地图与 PCT 规划图共用坐标系。其他地图的变换、建图和标定见[导航工作流](https://github.com/spacemit-robotics/ros2_spacemit_vslam/blob/main/src/navigation_bridge/navigation_workflow.md)。
 
 把 `root` 和 `site` 改为实际目录，`body_height` 改为站立行走时的实测机身高度（米）。确认相机空闲、遥控可独立停机，机器人站稳且 AI 和导航档均关闭。首次验证时隔离底盘速度输入，关闭其他目标发布者。另开 Bash 终端，按 `body.json` 设置 `ROS_DOMAIN_ID`，保持以下进程在前台运行。旧版安装若缺少 `share/bringup/launch/navigation_launch.py`，请先更新整机软件。
 
@@ -92,7 +91,7 @@ ros2 launch bringup navigation_launch.py source:=live profile:=saved_map \
     go2_cpu_affinity:=true enable_screen:=false cmd_vel_topic:=/navigation/cmd_vel \
     camera_config_file:="$root/config/camera.json" calibration_file:="$root/config/2.yaml" \
     imu_calibration_file:="$root/config/2.yaml" bridge_config:="$root/config/stereo_navigation.yaml" \
-    body_height:=0.4 model_path:="$HOME/.cache/models/vision/LAS2_M_288x384.fp16.onnx" \
+    body_height:=0.4 model_path:="/opt/unitree-go2-agent/models/vision/LAS2_M_288x384.fp16.onnx" \
     visual_map_directory:="$site/visual" visual_map_is_planning_map:=true \
     tomogram_file:="$site/planning/nav_map.npz" pct_config_file:="$site/planning/pct.yaml"
 ```
@@ -346,7 +345,7 @@ sudo ./run.sh ctl place add 会议室A
    如需回程顺路拍照，先标好“起点”和“转角”，将返程步骤写成去起点并带 `look_near: "转角"`，进入 1 米时取图。
    继续已挂起任务使用 `resume: true`。远程通知没有发送服务，当前只在对话中汇报。
 
-**停止边界**　适配器只向 `/cmd_vel_ai` 发布速度，经 `/go2/set_mode` 请求模式。只有明确交接、AI 档有效且导航档关闭时才转发速度。
+**停止边界**　只有明确交接、AI 档有效且导航档关闭时才转发速度。常规动作经 `/cmd_vel_ai` 和 `/go2/set_mode`，人员跟随经 `/go2/person_follow/agent`。跟随速度先经过同一安全闸门，再由运控核对会话和原始观测时间。授权超过 250 毫秒未续期即撤销，重新进入 AI 档也不会恢复旧跟随。
 适配器要求独占目标发布，等回执后才跟随。取消时用当前 `odom` 位姿替换本次已确认的目标。若起终点在同一栅格，`ctl place list` 可能显示“原地目标回执 failed”。请核对 `request_id` 递增、旧路径清空及机身停稳。普通目标的 `failed` 仍表示规划失败。
 检测到其他目标发布者或编号异常会放弃跟随。DDS 发现和回执都有延迟，无法排除同时发目标的竞争。联调时请关闭其他目标发布者。
 

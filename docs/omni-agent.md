@@ -1,10 +1,11 @@
 # Go2 语音控制指南
 
-[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [切换模型](#切换模型) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
+[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [人员跟随](#人员跟随) · [切换模型](#切换模型) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
 
 | 想做什么 | 需要准备 |
 | --- | --- |
 | 唤醒、前进、转向、坐下 | K3 本地语音，免 API 密钥 |
+| 说“跟着我” | 已标定的双目相机，免地图和 API 密钥 |
 | 对话、多步任务 | 大模型 API |
 | 标记地点 | 双目相机、IMU、标定和已定位的场地地图，免 API 密钥 |
 | 说“去前台” | 在上述基础上启用大模型 API、PCT 导航并标记前台，无需视觉大模型或拍照服务 |
@@ -15,7 +16,7 @@
 
 在联网的 K3（Bianbu）上准备麦克风、扬声器、遥控器，以及 Git、repo、Python 3.11+、ROS 2 Humble 和 [Go2 软件依赖](usage.md#32-软件依赖)。整机目标还需要 `spacemit-onnxruntime` ≥ 2.0.8、`mpp`、`libjpeg-dev` 和 `pkg-config`。
 
-在空目录中用 Bash 编译。整机目标包含定位、导航和快照节点。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。允许 SDK 自动安装缺少的系统依赖时，可用 `AUTO_INSTALL_DEPS=yes m -j2`。
+在空目录中用 Bash 编译。整机目标包含定位、导航、快照和双目跟随。首次构建需下载模型和 WebRTC 网关依赖（Go 1.26.3 或更高版本）。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。允许 SDK 自动安装缺少的系统依赖时，可用 `AUTO_INSTALL_DEPS=yes m -j2`。
 
 ```bash
 mkdir -p ~/spacemit_robot
@@ -78,6 +79,20 @@ sudo ./run.sh ctl status
 4. 再查 `ctl status`。确认 `latch.latched` 为 `false`，`owned`、`ready`、`motion_ready` 均为 `true`，`blockers` 为空。
 
 唤醒后说“往前走半米”，停稳后再试“左转三十度”“坐下”或“站起来”。横移距离为估算值，“往左挪一点”默认移动 **1 米**，建议说清“向左平移半米”。
+
+## 人员跟随
+
+按[双目跟随](usage.md#双目跟随可选)准备相机和标定文件。整机目标已准备模型，无需单独编译跟随。运控默认读取运行账号的 `$HOME/camera.json`。若配置在当前用户的 `~/spacemit_vslam/config/`，可用以下命令替换[日常启动](#日常启动)里的运控命令。
+
+```bash
+sudo env GO2_PERSON_FOLLOW_NAVIGATION_ROOT="$HOME/spacemit_vslam/config" bash application/ros2/unitree-go2/scripts/start-go2.sh
+```
+
+1. 先退出导航档并结束占用双目的导航或预览程序。完成上面的控制权交接，保持 AI 档。
+2. 说“小进小进，跟着我”。听到确认问题后，确认前后有空间再说“好的”。首次加载需要时间，锁定目标后才会移动。跟随沿用原生选人逻辑，丢失后可能跟上其他人，靠得太近时可能后退。
+3. 再次唤醒即打断，也可说“小进小进，别跟了”。语音退出后仍在 AI 档。遥控接管会结束 Agent 跟随，切回 AI 档不会自动恢复。单次跟随最长约 5 分钟。
+
+升级保留已有配置。要用本地口令，将[配置模板](../integrations/omni_agent/config/robot.toml)的 `[core.fast.confirm_commands]` 和 `[core.fast.cancel_commands]` 两段合入 `/etc/omni-agent/robot.toml`，停稳后重启交互服务。
 
 ## 结束使用
 

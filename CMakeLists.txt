@@ -38,18 +38,21 @@ option(GO2_INSTALL_AGENT "Install the Omni Agent integration in a native SDK pre
 if(DEFINED ENV{BUILD_TARGET_FILE} AND EXISTS "$ENV{BUILD_TARGET_FILE}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "$ENV{BUILD_TARGET_FILE}")
   execute_process(COMMAND jq -r
-    [[.enabled_package_options["application/ros2/unitree-go2"].enabled_integrations // [] | index("omni_agent") != null]]
-    "$ENV{BUILD_TARGET_FILE}" OUTPUT_VARIABLE go2_agent_selected
+    [[.enabled_package_options["application/ros2/unitree-go2"].enabled_integrations // [] | join(";")]]
+    "$ENV{BUILD_TARGET_FILE}" OUTPUT_VARIABLE go2_integrations
     OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE go2_target_status)
   if(NOT go2_target_status EQUAL 0)
     message(FATAL_ERROR "Cannot read Go2 target options")
   endif()
 endif()
-if(GO2_INSTALL_AGENT OR go2_agent_selected)
+if(GO2_INSTALL_AGENT OR "omni_agent" IN_LIST go2_integrations)
   set(ENV{GO2_INSTALL_AGENT} ON)
 endif()
 
 option(GO2_BUILD_PERSON_FOLLOW "Build the LAS2 stereo person follower" OFF)
+if("person_follow" IN_LIST go2_integrations)
+  set(GO2_BUILD_PERSON_FOLLOW ON)
+endif()
 option(GO2_BUILD_PERSON_FOLLOW_SIM "Build the ROS image follower for replay" OFF)
 if(GO2_BUILD_PERSON_FOLLOW_SIM)
   set(ENV{GO2_BUILD_PERSON_FOLLOW_SIM} ON)
@@ -60,6 +63,7 @@ endif()
 
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FollowVelocity.msg"
+  "msg/AgentFollow.msg"
   "srv/SetMode.srv"
   "srv/Calibration.srv"
   DEPENDENCIES std_msgs geometry_msgs)
@@ -201,7 +205,7 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME go2_follow_control COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/follow_control_test.py $<TARGET_FILE:go2_node> "${GO2_TEST_MODEL_DIR}")
-  # Four separate ROS discovery cycles share this test. Avoid contention with other mock controllers.
+  # Separate ROS discovery cycles share this test. Avoid contention with other mock controllers.
   set_tests_properties(go2_follow_control PROPERTIES RUN_SERIAL TRUE TIMEOUT 90
     ENVIRONMENT "ROS_DOMAIN_ID=195;ROS_LOCALHOST_ONLY=1;LD_PRELOAD=$<TARGET_FILE:no_hardware_io>")
   add_test(NAME go2_agent_dependencies COMMAND ${Python3_EXECUTABLE}

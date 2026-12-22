@@ -278,6 +278,9 @@ class Server:
             await asyncio.Event().wait()     # 测试口：这个来源的停止接口不返回
         if name == "velocity":
             await asyncio.shield(zero)
+        elif name == "follow":
+            while self.body.output.follow_pending():
+                await asyncio.sleep(0.02)
         elif name == "navigation":
             # 清导航后端的目标：取消动作那一步清过一次，这里不管有没有动作再清一次（残留的目标，S-2），
             # 等后端确认清了、不在动。只读快照，不调后端：后端卡住由这一步的时限兜底
