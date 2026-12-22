@@ -57,7 +57,7 @@ sudo bin/go2-agent start
 bin/go2-agent status
 ```
 
-`voice`、`judge`、`body`、`core` 应为 `active`。仅配置大模型后才需要 `planner active`。
+`voice`、`judge`、`body`、`core` 应为 `active`。使用本地 Qwen3-ASR 时还应看到 `asr active`，接入大模型后应看到 `planner active`。
 
 ## 验证语音
 
@@ -92,20 +92,26 @@ sudo bin/go2-agent stop
 
 ## 切换模型
 
-如果旧版没有 `models` 命令，先[升级一次](../integrations/omni_agent/README.md#升级已安装的程序)。以后切换已支持的模型无需重新编译。首次使用新模型时可能需要联网下载权重。
-
-例如把 SenseVoice 换成本地 Qwen3-ASR。新版 llama 用 `gguf`，原版 `0.2.5` 用 `smt`，具体见[后端要求](../integrations/omni_agent/README.md#qwen3-asr)。`set` 只暂存选择，预检失败时无需停服。
+旧版没有 `models` 命令时，先[升级一次](../integrations/omni_agent/README.md#升级已安装的程序)。切换已支持的模型无需重新编译，首次使用可能需要联网下载权重。
 
 ```bash
 cd /opt/unitree-go2-agent
 sudo bin/go2-agent models list
-sudo bin/go2-agent models set asr qwen3-asr --backend gguf
-sudo bin/go2-agent models list
 ```
 
-可连续 `set` 多项，`apply` 会一次应用全部暂存项。确认列表中的 `pending` 符合预期，或用 `sudo bin/go2-agent models discard` 放弃整批修改。
+识别和合成可以一起换。用本地 Qwen3-ASR 时，先用 `dpkg-query -W llama.cpp-tools-spacemit` 查版本，按下表选一行。其他版本见[后端要求](../integrations/omni_agent/README.md#qwen3-asr)。
 
-确认遥控已接管、机器狗停稳、AI 和导航档关闭，遥控能独立停机。停止交互期间语音停机不可用。逐行执行，成功后再执行下一行。已停服时跳过第一行。
+| 语音模型 | 切换命令 |
+| --- | --- |
+| Qwen3-ASR 识别（原版 `0.2.5`） | `sudo bin/go2-agent models set asr qwen3-asr --backend smt` |
+| Qwen3-ASR 识别（`0.2.5+20261202`、`0.2.6+20261215`） | `sudo bin/go2-agent models set asr qwen3-asr --backend gguf` |
+| SenseVoice 识别（默认） | `sudo bin/go2-agent models set asr sensevoice` |
+| Kokoro 中文合成 | `sudo bin/go2-agent models set tts kokoro_zh --voice zf_001` |
+| Matcha 中英混读 | `sudo bin/go2-agent models set tts matcha_zh_en` |
+
+`set` 只暂存，报错时无需停服。用 `sudo bin/go2-agent models list` 核对 `pending` 项。`apply` 会应用整批修改，`sudo bin/go2-agent models discard` 可全部取消。
+
+确认遥控已接管、机器狗停稳、AI 和导航档关闭，遥控能独立停机。停止交互期间语音停机不可用。逐行执行，成功后再执行下一行。首次启动前或已停服时跳过 `stop`。
 
 ```bash
 sudo bin/go2-agent stop
@@ -114,7 +120,7 @@ sudo bin/go2-agent start
 bin/go2-agent status
 ```
 
-启动后[试说一句](#验证语音)。只换回 SenseVoice，用 `sudo bin/go2-agent models set asr sensevoice` 后重复上述步骤。要恢复上一整版配置，停服后执行 `sudo bin/go2-agent models rollback`，成功后手动启动。更多示例见[其他语音模型、慢脑和离线准备](../integrations/omni_agent/README.md#切换设备模型)。
+启动后[试说一句](#验证语音)。要恢复上一整版配置，停服后执行 `sudo bin/go2-agent models rollback`，成功后手动启动。另见[唤醒、声纹、大模型和离线准备](../integrations/omni_agent/README.md#切换设备模型)。
 
 ## 接入大模型
 
@@ -187,6 +193,7 @@ sudo ./run.sh ctl place list
 | 现象 | 先检查 |
 | --- | --- |
 | 启动失败 | `sudo journalctl -u go2-agent-preflight.service -b -n 60` |
+| 本地 Qwen3-ASR 启动失败 | `sudo journalctl -u go2-agent-asr.service -b -n 60` |
 | 唤醒无声或不回应 | 检查 `/etc/voicekit/voicekit.json` 的声卡、`audio.wake_ack` 和 `omni-agent` 的 `controller` 授权 |
 | 能说话但不动 | 查看 `ctl status` 的 `issues`、`blockers` 和锁存原因，不要反复解锁 |
 | 能走但不能去前台 | 检查 `planner`、`ctl place list`、AI 档和导航的 `/navigation/cmd_vel` 输出 |
