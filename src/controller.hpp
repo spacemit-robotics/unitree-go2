@@ -82,7 +82,7 @@ struct ControllerStatus {
 class Controller final {
     public:
     explicit Controller(ControllerConfig config);
-    void set_velocity(VelocityCommand, TimePoint now);
+    void set_velocity(VelocityCommand, TimePoint now, TimePoint valid_until = TimePoint::max());
     ModeResult set_mode(Mode, const RobotState&, TimePoint now, bool finish_motion = false);
     ModeResult step_rollover(const RobotState&, TimePoint now);
     Commands tick(const RobotState&, TimePoint now);
@@ -126,6 +126,7 @@ class Controller final {
     VelocityCommand velocity_{};
     VelocityCommand ramped_velocity_{};
     TimePoint velocity_at_{}, transition_at_{}, policy_at_{};
+    TimePoint velocity_deadline_{TimePoint::max()};
     TimePoint ramped_velocity_at_{};
     std::optional<TimePoint> imu_stale_since_;
     Joints initial_{}, target_{};

@@ -68,6 +68,7 @@ const char* switch_mode_display(const std::string& mode) {
     if (mode == "walk") return "平地行走";
     if (mode == "wave") return "招手";
     if (mode == "navigation") return "导航";
+    if (mode == "person_follow") return "智能跟随";
     if (mode == "ai_agent") return "AI模式";
     if (mode == "terrain") return "综合地形";
     return mode.c_str();
@@ -168,6 +169,7 @@ class SbusTeleopNode final : public rclcpp::Node {
         wheel_extreme_margin_ = parameter(*this, "wheel_extreme_margin", 100);
         deadband_ = parameter(*this, "deadband", 0.01);
         frame_timeout_ = parameter(*this, "frame_timeout_sec", 0.25);
+        person_follow_enabled_ = parameter(*this, "person_follow_enabled", false);
         shared_control_ = parameter(*this, "shared_control", false);
         connection_timeout_ = parameter(*this, "connection_timeout_sec", 1.0);
         edge_debounce_ = parameter(*this, "edge_debounce_sec", 0.08);
@@ -200,7 +202,7 @@ class SbusTeleopNode final : public rclcpp::Node {
         slot_pub_ = create_publisher<std_msgs::msg::Int32>("/go2/sbus_slot", 1);
         light_client_ = create_client<std_srvs::srv::Trigger>("/go2/toggle_white_light");
         mode_client_ = create_client<unitree_go2::srv::SetMode>(
-            shared_control_ ? "/go2/set_mode_rc" : "/go2/set_mode");
+            (shared_control_ || person_follow_enabled_) ? "/go2/set_mode_rc" : "/go2/set_mode");
         frame_event_ = std::make_shared<SbusFrameEvent>([this](const SbusFrameEvent::Batch& batch) {
             if (batch.overflow) {
                 have_frame_ = false;
@@ -337,6 +339,8 @@ class SbusTeleopNode final : public rclcpp::Node {
                 return "forward_jump";
             case 9:
                 return "walk";
+            case 11:
+                return person_follow_enabled_ ? "person_follow" : "";
             default:
                 return "";
         }
@@ -415,7 +419,7 @@ class SbusTeleopNode final : public rclcpp::Node {
         // External ownership can also change through slot 4 or another client.
         if (pending_mode_.empty() && mode == current_mode_ && mode != "rollover" && mode != "stand" &&
             mode != "crouch" && mode != "passive_direct" && mode != "passive" && mode != "forward_jump" &&
-            mode != "sit" && mode != "navigation" && mode != "ai_agent")
+            mode != "sit" && mode != "navigation" && mode != "ai_agent" && mode != "person_follow")
             return true;
         if (!request_mode(mode, slot)) return false;
         pending_slot_ = 0;
@@ -495,7 +499,7 @@ class SbusTeleopNode final : public rclcpp::Node {
         }
         last_frame_ = received;
         input_slot_ = selected_slot(frame);
-        publish_slot(received);
+        publish_slot(input_slot_);
         passive_requested_ = false;
 
         if (!buttons_initialized_) {
@@ -603,20 +607,21 @@ class SbusTeleopNode final : public rclcpp::Node {
         velocity_pub_->publish(message);
     }
 
-    bool publish_slot(TimePoint now) {
-        const bool connected = valid_frame_received_ &&
-            seconds_since(last_frame_, now) <= (shared_control_ ? connection_timeout_ : frame_timeout_);
+    void publish_slot(int value) {
         std_msgs::msg::Int32 slot;
-        slot.data = connected ? input_slot_ : 0;
+        slot.data = value;
         slot_pub_->publish(slot);
-        return connected;
     }
 
     void publish_command() {
         check_receiver();
         const bool fresh = valid_frame_received_ && seconds_since(last_frame_, Clock::now()) <= frame_timeout_;
         std_msgs::msg::Bool alive;
-        alive.data = shared_control_ ? publish_slot(Clock::now()) : fresh;
+        alive.data = shared_control_ ? valid_frame_received_ &&
+            seconds_since(last_frame_, Clock::now()) <= connection_timeout_ : fresh;
+        // Only a valid receiver frame refreshes a nonzero slot. Keep manual
+        // ownership until disconnect, independently of the follow watchdog.
+        if (shared_control_ && !alive.data) publish_slot(0);
         alive_pub_->publish(alive);
         // Keep publishing live sticks in navigation for guidance consumers.
         // go2_node gates /cmd_vel_rc forwarding, not this telemetry stream.
@@ -669,7 +674,7 @@ class SbusTeleopNode final : public rclcpp::Node {
     int switch_low_{700}, switch_high_{1300}, wheel_extreme_margin_{100};
     double deadband_{0.01};
     double frame_timeout_{0.25}, edge_debounce_{0.08}, connection_timeout_{1.0};
-    bool shared_control_{false};
+    bool shared_control_{false}, person_follow_enabled_{false};
     int input_slot_{0};
     // 原厂 SportModeFsm::GetJoystick 对横移和偏航都取负号：vy=-CH4，yaw=-CH1。
     // 因此当前遥控器默认保持这两个反向映射；不要把入口站立摆动误判成 yaw 符号问题。

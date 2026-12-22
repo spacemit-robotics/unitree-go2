@@ -21,6 +21,8 @@
         </div>
         <div class="camera-frame">
           <span id="camera-placeholder">摄像头未打开</span>
+          <video id="follow-camera" muted autoplay playsinline hidden></video>
+          <canvas id="follow-boxes" width="640" height="400" aria-label="跟随目标与距离" hidden></canvas>
           <iframe id="camera-stream" title="摄像头 WebRTC 画面" allow="autoplay; fullscreen" hidden></iframe>
         </div>
         <small id="camera-status">摄像头关闭</small>
@@ -60,6 +62,7 @@
         <button class="page-button selected" type="button" data-page="0">1</button>
         <button class="page-button" type="button" data-page="1">2</button>
         <button class="page-button" type="button" data-page="2">3</button>
+        <button id="follow-page" class="page-button" type="button" data-page="3" hidden>4</button>
       </nav>
 
       <section class="panel pages-panel">
@@ -77,6 +80,11 @@
           <button class="action-button accent" type="button" data-mode="navigation">导航</button>
           <button class="action-button accent" type="button" data-mode="ai_agent">AI</button>
           <button class="action-button" type="button" data-mode="supermimic_rough">SuperMimic</button>
+        </div>
+        <div class="page">
+          <button id="follow-preview" class="action-button" type="button" data-mode="person_follow_preview">打开跟随画面</button>
+          <button id="follow-auto" class="action-button accent" type="button" data-mode="person_follow">开始跟随</button>
+          <button id="follow-eis" type="button" aria-pressed="false" hidden>画面防抖</button>
         </div>
         <div id="page-status" class="page-status">第 1 页 · 键盘 Q/W/E/A/S/D 可控制移动</div>
       </section>

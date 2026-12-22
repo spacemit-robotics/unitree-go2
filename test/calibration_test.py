@@ -8,6 +8,7 @@ import importlib.util
 import io
 import math
 import os
+import platform
 import pty
 import select
 import struct
@@ -378,15 +379,20 @@ def exercise_brake_capture(tool, error=0, corrupt=False, initial_timeouts=0):
 class BrakeCaptureTest(unittest.TestCase):
     tool = None
 
-    def test_brake_frames_feedback_retries_and_arguments(self):
+    def setUp(self):
         if self.tool is None:
-            self.skipTest("pass --capture-tool to test the compiled motor driver over a PTY")
+            self.skipTest("pass --capture-tool to test motor_brake_capture")
+
+    def test_rejects_invalid_motor_id(self):
+        invalid = subprocess.run([self.tool, "/dev/not-opened", "1junk", "20"], capture_output=True)
+        self.assertEqual(invalid.returncode, 2)
+
+    @unittest.skipUnless(platform.machine() == "riscv64", "the SDK ships the M8010-A driver only for riscv64")
+    def test_brake_frames_feedback_and_retries(self):
         for error, corrupt, timeouts in ((0, False, 0), (1, False, 0), (0, True, 0),
                                          (0, False, 2), (0, False, 4)):
             with self.subTest(error=error, corrupt=corrupt, initial_timeouts=timeouts):
                 exercise_brake_capture(self.tool, error, corrupt, timeouts)
-        invalid = subprocess.run([self.tool, "/dev/not-opened", "1junk", "20"], capture_output=True)
-        self.assertEqual(invalid.returncode, 2)
 
 
 if __name__ == "__main__":

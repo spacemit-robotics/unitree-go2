@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "node.hpp"
+#include "follow_limits.hpp"
 
 #include <algorithm>
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -252,11 +253,16 @@ Node::Node() : rclcpp::Node("go2") {
     c.policy_adapter = std::make_shared<PolicyAdapter>(policy_config, model_path);
     controller_ = std::make_unique<Controller>(c);
     hardware_ = std::make_unique<Hardware>(h);
+    person_follow_enabled_ = parameter(*this, "person_follow_enabled", false);
     input_source_ = parameter(*this, "teleop_source", std::string("none"));
     if (input_source_ != "none" && input_source_ != "sbus" && input_source_ != "web" && input_source_ != "any")
         throw std::invalid_argument("teleop_source must be none, sbus, web or any");
     rc_control_ = input_source_ == "sbus";
     sbus_connection_timeout_ = parameter(*this, "sbus_connection_timeout_sec", 1.0);
+    sbus_frame_timeout_ = parameter(*this, "sbus_frame_timeout_sec", 0.25);
+    if (!std::isfinite(sbus_frame_timeout_) || sbus_frame_timeout_ <= .05 ||
+        sbus_frame_timeout_ > 1.0 || sbus_frame_timeout_ > sbus_connection_timeout_)
+        throw std::invalid_argument("invalid SBUS frame timeout");
     if (!std::isfinite(sbus_connection_timeout_) || sbus_connection_timeout_ < .25 ||
         sbus_connection_timeout_ > 10.0)
         throw std::invalid_argument("invalid SBUS connection timeout");
@@ -324,6 +330,7 @@ Node::Node() : rclcpp::Node("go2") {
         "/cmd_vel_direct", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
             const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
+            if (follow_source_.load() != FollowSource::kNone) return;
             try {
                 controller_->set_velocity({static_cast<float>(msg->linear.x), static_cast<float>(msg->linear.y),
                                                 static_cast<float>(msg->angular.z)},
@@ -337,7 +344,8 @@ Node::Node() : rclcpp::Node("go2") {
         "/cmd_vel_web", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
             const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
-            if (rc_control_.load() || navigation_mode_.load() || ai_agent_mode_.load()) return;
+            if (rc_control_.load() || navigation_mode_.load() || ai_agent_mode_.load() ||
+                follow_source_.load() != FollowSource::kNone) return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z))
                 return;
             direct_velocity_pub_->publish(*msg);
@@ -365,7 +373,7 @@ Node::Node() : rclcpp::Node("go2") {
         "/cmd_vel_rc", rclcpp::SensorDataQoS(),
         [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
             const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
-            if ((input_source_ == "any" && !rc_control_.load()) ||
+            if (follow_source_.load() != FollowSource::kNone || (input_source_ == "any" && !rc_control_.load()) ||
                 navigation_mode_.load(std::memory_order_relaxed) || ai_agent_mode_.load(std::memory_order_relaxed))
                 return;
             if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->angular.z)) {
@@ -399,6 +407,58 @@ Node::Node() : rclcpp::Node("go2") {
             direct_velocity_pub_->publish(*msg);
         },
         subscription_options);
+    if (person_follow_enabled_) {
+        follow_session_sub_ = create_subscription<std_msgs::msg::Bool>(
+            "/go2/person_follow/session_alive", 1,
+            [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+                const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
+                follow_session_at_ = SteadyClock::now();
+                follow_session_ok_ = msg->data;
+                update_input_control(follow_session_at_);
+            }, subscription_options);
+        navigation_busy_sub_ = create_subscription<std_msgs::msg::Bool>(
+            "/go2/person_follow/navigation_busy", rclcpp::QoS(1).transient_local(),
+            [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+                const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
+                navigation_busy_ = msg->data;
+                if (navigation_busy_ && follow_preview_.load()) {
+                    update_input_control(SteadyClock::now());
+                }
+            }, subscription_options);
+        person_follow_velocity_sub_ = create_subscription<unitree_go2::msg::FollowVelocity>(
+            "/go2/person_follow/cmd_vel", rclcpp::SensorDataQoS().keep_last(1),
+            [this](unitree_go2::msg::FollowVelocity::ConstSharedPtr msg) {
+                const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
+                const auto received = SteadyClock::now();
+                update_input_control(received);
+                if (follow_source_.load() == FollowSource::kNone ||
+                    controller_->status().protective_crouch || msg->header.stamp.sec <= 0 ||
+                    msg->header.stamp.nanosec >= 1000000000U) return;
+                const auto stamp = rclcpp::Time(msg->header.stamp);
+                if (msg->start_ns <= 0 || msg->start_ns != follow_start_ns_.load() ||
+                    stamp.nanoseconds() < msg->start_ns || stamp.nanoseconds() <= follow_command_ns_.load()) return;
+                const auto age = (get_clock()->now() - stamp).to_chrono<std::chrono::nanoseconds>();
+                if (age.count() < 0 || age >= follow::kVisionTimeout || !std::isfinite(msg->twist.linear.x) ||
+                    !std::isfinite(msg->twist.linear.y) || !std::isfinite(msg->twist.angular.z)) return;
+                // Convert once to the control loop's steady clock. Retransmission cannot renew old depth.
+                const auto sent = received - age;
+                auto deadline = received;
+                if (msg->observation_ns != 0) {
+                    if (msg->observation_ns < msg->start_ns || msg->observation_ns > stamp.nanoseconds()) return;
+                    deadline = sent - std::chrono::nanoseconds(stamp.nanoseconds() - msg->observation_ns)
+                        + follow::kVisionTimeout;
+                    if (deadline <= received) return;
+                } else if (msg->twist.linear.x != 0 || msg->twist.linear.y != 0 || msg->twist.angular.z != 0) {
+                    return;
+                }
+                follow_command_ns_ = stamp.nanoseconds();
+                controller_->set_velocity(
+                    {static_cast<float>(std::clamp(msg->twist.linear.x, -0.30, follow::kForward)),
+                        static_cast<float>(std::clamp(msg->twist.linear.y, -0.26, 0.26)),
+                        static_cast<float>(std::clamp(msg->twist.angular.z, -follow::kTurnRate, follow::kTurnRate))},
+                    sent, deadline);
+            }, subscription_options);
+    }
     const auto mode_callback = [this](const char* source) {
         return [this, source](const std::shared_ptr<unitree_go2::srv::SetMode::Request> request,
             std::shared_ptr<unitree_go2::srv::SetMode::Response> response) {
@@ -415,8 +475,31 @@ Node::Node() : rclcpp::Node("go2") {
                 }
                 const auto state = hardware_->read();
                 const auto now = SteadyClock::now();
+                const bool preview = request->mode == "person_follow_preview";
+                const bool automatic = request->mode == "person_follow";
+                auto follow_source = FollowSource::kNone;
+                if (preview || automatic) {
+                    if (!person_follow_enabled_) throw std::runtime_error("双目跟随未启用");
+                    if (navigation_mode_.load() || navigation_busy_)
+                        throw std::runtime_error("导航优先，请先退出导航再开启双目跟随");
+                    if (!follow_session_ok_)
+                        throw std::runtime_error("跟随服务未就绪，请检查双目跟随进程");
+                    if (automatic && std::string_view(source) == "sbus" && sbus_slot_.load() == 11 &&
+                        seconds(SteadyClock::now() - sbus_slot_at_) <= sbus_frame_timeout_) {
+                        follow_source = FollowSource::kSbus;
+                    } else if (std::string_view(source) == "web" && (input_source_ == "web" || input_source_ == "any")) {
+                        if (automatic && !follow_preview_.load())
+                            throw std::runtime_error("请先打开跟随画面");
+                        if ((automatic || !follow_preview_.load()) &&
+                            (!web_alive_ || seconds(SteadyClock::now() - web_report_at_) > .30))
+                            throw std::runtime_error("网页控制未连接，请重试");
+                        if (automatic) follow_source = FollowSource::kWeb;
+                    } else {
+                        throw std::runtime_error("请从遥控器 11 号位或网页进入双目跟随");
+                    }
+                }
                 const bool rollover_step = request->mode == "rollover_step";
-                const auto requested_mode = rollover_step ? Mode::kRollover :
+                const auto requested_mode = preview ? Mode::kWalk : rollover_step ? Mode::kRollover :
                     parse_mode(request->mode == "passive_direct" ? "passive" : request->mode);
                 if (!rollover_step && !policy_->load_error(requested_mode).empty())
                     throw std::runtime_error(
@@ -444,7 +527,13 @@ Node::Node() : rclcpp::Node("go2") {
                         navigation_mode_.exchange(navigation, std::memory_order_relaxed) != navigation;
                     const bool ai_agent_changed =
                         ai_agent_mode_.exchange(ai_agent, std::memory_order_relaxed) != ai_agent;
-                    if (navigation_changed || ai_agent_changed) {
+                    const bool follow_changed = follow_source_.exchange(follow_source) != follow_source;
+                    const bool preview_changed = follow_preview_.exchange(preview || automatic) != (preview || automatic);
+                    if (follow_changed) {
+                        follow_start_ns_ = automatic ? get_clock()->now().nanoseconds() : 0;
+                        follow_command_ns_ = 0;
+                    }
+                    if (navigation_changed || ai_agent_changed || follow_changed || preview_changed) {
                         // Navigation, AI and manual walking can switch owners without a policy change.
                         controller_->set_velocity({}, now);
                         direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
@@ -528,6 +617,7 @@ Node::Node() : rclcpp::Node("go2") {
         });
     web_alive_sub_ = create_subscription<std_msgs::msg::Bool>("/go2/web_alive", 1,
         [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             web_alive_ = msg->data;
             web_report_at_ = SteadyClock::now();
         });
@@ -652,15 +742,34 @@ void Node::update_lights() {
 
 void Node::update_input_control(TimePoint now) {
     const int slot = sbus_slot_.load();
-    const bool rc = input_source_ == "sbus" || (input_source_ == "any" && slot > 0 && slot != 4 &&
-        sbus_slot_at_ != TimePoint{} && seconds(now - sbus_slot_at_) <= sbus_connection_timeout_);
+    const bool sbus_fresh = sbus_slot_at_ != TimePoint{} &&
+        seconds(now - sbus_slot_at_) <= sbus_connection_timeout_;
+    const bool rc = input_source_ == "sbus" || (input_source_ == "any" && slot > 0 && slot != 4 && sbus_fresh);
+    const auto follow = follow_source_.load();
+    // Loss of the onboard supervisor is independent of the browser connection.
+    const bool session_lost = follow_session_at_ == TimePoint{} || seconds(now - follow_session_at_) > 1.5;
+    if (session_lost) follow_session_ok_ = false;
+    const bool follow_finished = ((navigation_busy_ || session_lost) && follow_preview_.load()) ||
+        (follow != FollowSource::kNone && !follow_session_ok_) ||
+        (follow == FollowSource::kSbus && (slot != 11 || seconds(now - sbus_slot_at_) > sbus_frame_timeout_)) ||
+        (follow == FollowSource::kWeb && rc);
+    if (follow_finished) {
+        follow_source_.store(FollowSource::kNone);
+        follow_start_ns_.store(0);
+        // After a status gap the supervisor can reopen video, but never resume motion.
+        follow_preview_.store(follow == FollowSource::kWeb && !rc && !navigation_busy_ &&
+            !session_lost && !follow_session_ok_);
+        follow_command_ns_ = 0;
+    }
     // A receiver dropout/reconnect changes the manual endpoint, not the
     // navigation/AI velocity owner. Slot selection and accepted mode requests
     // explicitly update that ownership instead.
-    if (rc_control_.exchange(rc) == rc) return;
-    controller_->set_velocity({}, now);
-    direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
-    RCLCPP_INFO(get_logger(), "输入控制切换：%s", rc ? "遥控器" : "网页");
+    const bool input_changed = rc_control_.exchange(rc) != rc;
+    if (input_changed || follow_finished) {
+        controller_->set_velocity({}, now);
+        direct_velocity_pub_->publish(geometry_msgs::msg::Twist{});
+    }
+    if (input_changed) RCLCPP_INFO(get_logger(), "输入控制切换：%s", rc ? "遥控器" : "网页");
 }
 
 void Node::control_tick() {
@@ -713,6 +822,12 @@ void Node::control_tick() {
         ((s.protective_crouch && !last_native_protective_) ||
         (s.mode == Mode::kPassive && last_control_mode_ != Mode::kPassive));
     last_control_mode_ = s.mode;
+    if (s.mode == Mode::kPassive || s.protective_crouch) {
+        follow_source_ = FollowSource::kNone;
+        follow_preview_ = false;
+        follow_start_ns_ = 0;
+        follow_command_ns_ = 0;
+    }
     if (s.mode == Mode::kPassive) {
         navigation_mode_.store(false, std::memory_order_relaxed);
         ai_agent_mode_.store(false, std::memory_order_relaxed);
@@ -897,6 +1012,12 @@ void Node::publish_status() {
         {"reason", status.reason},
         {"rollover_segments", status.rollover_segments},
         {"rollover_step", status.rollover_step}, {"rollover_step_running", status.rollover_step_running},
+        {"person_follow_available", person_follow_enabled_},
+        {"person_follow_preview", follow_preview_.load()},
+        {"person_follow_enabled", follow_source_.load() != FollowSource::kNone},
+        {"person_follow_navigation_busy", navigation_busy_.load()},
+        {"person_follow_start_ns", follow_start_ns_.load()},
+        {"person_follow_command_ns", follow_command_ns_.load()},
         {"navigation_enabled", navigation_mode_.load(std::memory_order_relaxed)},
         {"ai_agent_enabled", ai_agent_mode_.load(std::memory_order_relaxed)},
         {"calibration_active", calibration_active_.load(std::memory_order_relaxed)},

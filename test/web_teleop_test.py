@@ -53,7 +53,8 @@ for item in tree.body:
         namespace["AXIS_LIMITS"] = ast.literal_eval(item.value)
     if isinstance(item, ast.FunctionDef) and item.name in ("finite", "parse_axes"):
         exec(compile(ast.Module(body=[item], type_ignores=[]), str(source), "exec"), namespace)
-for name in ("handler", "set_mode", "controller_ready", "update_lights"):
+for name in ("handler", "set_mode", "controller_ready", "update_lights", "follow_status", "follow_overlay",
+             "follow_video"):
     method = next(item for item in web_node.body if isinstance(item, ast.FunctionDef) and item.name == name)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
 
@@ -175,6 +176,18 @@ class StatusUpdateTests(unittest.TestCase):
 
 
 class CameraTests(unittest.TestCase):
+    def test_video_release_does_not_acknowledge_gateway_failure(self):
+        client = Mock()
+        response = client.getresponse.return_value
+        response.read.return_value = b""
+        with patch.dict(namespace, HTTPConnection=Mock(return_value=client)):
+            for code in (204, 404, 410, 500, 503):
+                response.status = code
+                status, body = namespace["follow_video"](Mock(), {"close": "a" * 32})
+                self.assertEqual(status, 200 if code < 500 else 503)
+                self.assertEqual(bool(body.get("ok")), code < 500)
+                client.request.assert_called_with("DELETE", "/whep/" + "a" * 32)
+
     def test_missing_usb_camera_reports_cause_without_starting_processes(self):
         camera = Camera()
         with patch.object(camera, "_candidates", return_value=[]), patch.object(subprocess, "Popen") as start:
@@ -589,6 +602,64 @@ class WebHttpTests(unittest.TestCase):
                     self.assertEqual(self.node.mode_client.call_async.call_args.args[0].mode, mode)
                     self.assertEqual(self.node._navigation_enabled, mode == "navigation")
                     self.assertEqual(self.node._ai_agent_enabled, mode == "ai_agent")
+
+    def test_follow_status_distinguishes_detection_from_lock(self):
+        self.node._lock = threading.Lock()
+        self.node._lights = {"person_follow_preview": True}
+        state = {"fresh": True, "people": 1, "people_with_depth": 0, "locked": False}
+        for changes, hint in [({}, "未获得有效的人体深度"), ({"people_with_depth": 1}, "等待目标锁定"),
+                              ({"locked": True}, "已锁定目标"), ({"fresh": False}, "画面延迟过高")]:
+            state.update(changes)
+            namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+            self.assertEqual(self.node._follow_hint, hint)
+
+    def test_follow_avoidance_needs_live_depth(self):
+        self.node._lock = threading.Lock()
+        self.node._lights = {"person_follow_preview": True, "person_follow_enabled": True}
+        state = {"fresh": True, "depth_fresh": True, "local_avoid": True, "detour": "blocked"}
+        namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+        self.assertTrue(self.node._follow_avoid)
+        self.assertEqual(self.node._follow_hint, "前方受阻")
+        state["depth_fresh"] = False
+        namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+        self.assertFalse(self.node._follow_avoid)
+        self.assertEqual(self.node._follow_hint, "等待双目深度")
+
+    def test_overlay_expires_even_when_control_acks_continue(self):
+        self.node._lock = threading.Lock()
+        self.node._lights = {"person_follow_preview": True}
+        state = {"fresh": True, "stamp_ns": time.time_ns() - 100000000, "boxes": []}
+        namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+        self.assertLessEqual(namespace["follow_overlay"](self.node)["ttl_ms"], 150)
+        self.node._follow_frame_at -= 0.25
+        self.assertIsNone(namespace["follow_overlay"](self.node))
+
+    def test_follow_needs_an_enabled_fresh_preview(self):
+        self.node._lock = threading.Lock()
+        self.node.shared_control = False
+        self.node._lights = {"person_follow_available": False, "person_follow_preview": False}
+        self.node.mode_client = Mock()
+        self.node.set_mode = lambda mode: namespace["set_mode"](self.node, mode)
+        self.assertFalse(self.request("mode", {"mode": "person_follow_preview"})[1]["accepted"])
+        self.node._lights["person_follow_available"] = True
+        self.assertFalse(self.request("mode", {"mode": "person_follow"})[1]["accepted"])
+        self.node._lights["person_follow_preview"] = True
+        self.node._follow_overlay = {"stamp": "1", "boxes": []}
+        self.node._follow_avoid = True
+        self.node._follow_frame_at = time.monotonic() - 2
+        self.assertFalse(self.request("mode", {"mode": "person_follow"})[1]["accepted"])
+        self.node.mode_client.call_async.assert_not_called()
+        self.node._follow_frame_at = time.monotonic()
+        self.node._follow_avoid = False
+        self.assertFalse(self.request("mode", {"mode": "person_follow"})[1]["accepted"])
+        self.node._follow_avoid = True
+        future = self.node.mode_client.call_async.return_value
+        future.result.return_value = SimpleNamespace(accepted=True, message="ok")
+        future.add_done_callback.side_effect = lambda done: done(future)
+        with patch.dict(namespace, {"SetMode": SimpleNamespace(Request=SimpleNamespace)}):
+            self.assertTrue(self.request("mode", {"mode": "person_follow"})[1]["accepted"])
+        self.assertEqual(self.node.mode_client.call_async.call_args.args[0].mode, "person_follow")
+        self.assertEqual(self.node._velocity, (0.0, 0.0, 0.0))
 
     def test_removed_mode_is_rejected_without_calling_controller(self):
         self.node.mode_client = Mock()

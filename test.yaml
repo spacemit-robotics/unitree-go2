@@ -7,16 +7,18 @@ tests:
   - name: go2-software-regression
     description: >
       Verifies Go2 control, ONNX policies, calibration, hardware abstraction,
-      SBUS events and web APIs without real hardware.
+      SBUS events, web APIs and stereo follow replay without real hardware.
     category: functional
     scopes: [pr, scheduled]
     timeout_s: 900
     workdir: sdk
     requires:
-      commands: [cmake, ctest, python3]
+      commands: [cmake, ctest, python3, curl, sha256sum]
       network: true
       external_resources:
         - https://archive.spacemit.com/spacemit-ai/model_zoo/rl/unitree-go2/
+        - https://archive.spacemit.com/spacemit-ai/model_zoo/vision/
+        - https://raw.githubusercontent.com/spacemit-robotics/ros2_person_follow/a4262c51dc9bf89efb89b5d1e3ce57a371fccc54/person_follow/person_follow_cv/data/test.jpg
     command: |
       set -eo pipefail
       source build/envsetup.sh
@@ -34,17 +36,25 @@ tests:
           fi
       )
       # Reach the model archive directly instead of inheriting an outbound proxy.
-      NO_PROXY="${NO_PROXY:+${NO_PROXY},}archive.spacemit.com" \
-      no_proxy="${no_proxy:+${no_proxy},}archive.spacemit.com" \
-          python3 "$SROBOTIS_TEST_MODULE/scripts/download_models_go2.py"
+      export NO_PROXY="${NO_PROXY:+${NO_PROXY},}archive.spacemit.com"
+      export no_proxy="${no_proxy:+${no_proxy},}archive.spacemit.com"
+      python3 "$SROBOTIS_TEST_MODULE/scripts/download_models_go2.py"
+      python3 "$SROBOTIS_TEST_MODULE/scripts/download_models_go2.py" --follow
+      image="$SROBOTIS_TEST_ARTIFACT_DIR/person-follow.jpg"
+      curl -fsSL --retry 3 --max-time 60 -o "$image" \
+          "https://raw.githubusercontent.com/spacemit-robotics/ros2_person_follow/a4262c51dc9bf89efb89b5d1e3ce57a371fccc54/person_follow/person_follow_cv/data/test.jpg"
+      echo "6e52b06562d6280810c56a55074f662763f790d6c748bcabedc1c1ecdac23ee3  $image" | sha256sum -c -
+      export GO2_BUILD_PERSON_FOLLOW_SIM=ON
       (
           cd "$SROBOTIS_TEST_MODULE"
-          mm --with-deps -j4 -DBUILD_TESTING=ON
+          mm --with-deps -j4 -DBUILD_TESTING=ON -DGO2_BUILD_PERSON_FOLLOW_SIM=ON -DGO2_REPLAY_IMAGE="$image"
       )
       # shellcheck disable=SC1090
       source "$ROS_SETUP"
       source output/staging/setup.bash
-      ctest --test-dir output/build/ros2/application/unitree_go2 \
+      build_dir=output/build/ros2/application/unitree_go2
+      ctest --test-dir "$build_dir" -N | grep 'go2_follow_replay'
+      ctest --test-dir "$build_dir" \
           --no-tests=error --output-on-failure -j4 \
           --output-junit "$SROBOTIS_TEST_ARTIFACT_DIR/ctest.xml"
 

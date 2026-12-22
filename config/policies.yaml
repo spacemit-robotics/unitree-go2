@@ -424,6 +424,9 @@ model_manifest:
     ai_agent:
       remote_slot: 6
       path: go2_blind_rough.onnx
+    person_follow:
+      remote_slot: 11
+      path: go2_blind_rough.onnx
     forward_jump:
       remote_slot: 7
       path: go2_forward_jump.onnx
@@ -472,6 +475,18 @@ model_manifest:
       sha256: 2614d0e07a4a6c8d68ac664738780da1c11062d4c34e41b95a54002a28afb567
   reserved_remote_slots:
   - 8
+  person_follow:
+    archive:
+      base_url: https://archive.spacemit.com/
+    files:
+      yolov8n_352x640_no_dfl.q.onnx:
+        remote_path: spacemit-ai/model_zoo/vision/yolov8/yolov8n_352x640_no_dfl.q.onnx
+        bytes: 3365871
+        sha256: ef56fa5ad580ad4622d01765edadb08629bf76fb2e64700913226232abdc81bd
+      avtrack_deit_depth6.q.onnx:
+        remote_path: spacemit-ai/model_zoo/vision/AVTrack/avtrack_deit_depth6.q.onnx
+        bytes: 5694556
+        sha256: 78a653072eb43e9b26e58ef8745686faba88180097006fdbc41c897b72cef07d
   archive:
     base_url: https://archive.spacemit.com/spacemit-ai/model_zoo/rl/unitree-go2/
   files:

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "controller.hpp"
+#include "follow_limits.hpp"
 #include "policy.hpp"
 #include "rl_service.h"
 #include "support.hpp"
@@ -96,6 +97,10 @@ void check_policy_contracts(const std::string& models) {
     near(walking[6], 1.F);
     near(walking[7], -.4F);
     near(walking[8], 1.F);
+    const auto& limits = test_adapter().spec_for(Mode::kWalk);
+    near(limits.vx_hi, go2::follow::kForward);
+    near(limits.yaw_lo, -go2::follow::kTurnRate);
+    near(limits.yaw_hi, go2::follow::kTurnRate);
     const go2::Joints walking_default{.1F, -.1F, .1F, -.1F, .8F, .8F, 1.F, 1.F,
         -1.5F, -1.5F, -1.5F, -1.5F};
     check_proprioception(walking, 9U, state, previous, Mode::kWalk, walking_default);
@@ -181,7 +186,7 @@ void check_policy_contracts(const std::string& models) {
     const auto manifest = config["model_manifest"]["models"];
     const auto walk_path = config["rl_policy"]["onnx_infer"]["policies"]["walk"]["model_path"].as<std::string>();
     const auto walk_action = policy.infer(Mode::kWalk, walking, &state, 0U);
-    for (const char* input : {"walk", "navigation", "ai_agent"}) {
+    for (const char* input : {"walk", "navigation", "ai_agent", "person_follow"}) {
         assert(manifest[input]["path"].as<std::string>() == walk_path);
         const auto mode = go2::parse_mode(input);
         assert(mode == Mode::kWalk && policy.has_model(mode));

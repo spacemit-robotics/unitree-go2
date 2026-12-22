@@ -161,7 +161,13 @@ ls -l /dev/serial/by-id/ /dev/serial/by-path/
 
 ### 3.1 按需组合下载 SDK
 
-需要语音控制时，请改用 [Omni Agent 整机目标](omni-agent.md#首次安装)。本机标定仍按第 4 节操作。
+按用途选择下载分组和构建目标。本机标定仍按第 4 节操作。
+
+| 用途 | `repo init -g` | `lunch` |
+| --- | --- | --- |
+| 网页、遥控器和基础运控 | `core,model_zoo_rl,peripherals,unitree-go2` | `k3-com260-unitree-go2` |
+| [双目跟随](#双目跟随可选) | `go2-agent` | `k3-com260-unitree-go2`，再按 5.1 节构建双目组件和跟随节点 |
+| [语音控制与已有地图导航](omni-agent.md#首次安装) | `go2-agent` | `k3-com260-unitree-go2-agent` |
 
 两种硬件方案共用以下下载和构建流程。命令在 K3 板端以 root 执行，SDK 位于 `/root/spacemit_robot`。镜像和基础环境参考 [构建编译](https://github.com/spacemit-com/docs-ros/blob/main/zh/k3/02-快速入门/2.3-构建编译.md)。使用普通用户时，替换工作目录，需要管理系统配置和服务时使用 `sudo`。
 
@@ -174,18 +180,19 @@ git config --global user.name "Your Name"
 git config --global user.email "you@example.com"
 ```
 
-在新工作目录中按分组获取代码：
+以下命令以基础运控为例。使用双目跟随时，将 `repo init` 的分组选项替换为 `-g go2-agent`，以下载双目组件源码。单独使用跟随无需启动 Omni Agent。
 
 ```bash
 mkdir -p /root/spacemit_robot
 cd /root/spacemit_robot
 repo init -u https://github.com/spacemit-robotics/manifest.git -b main -m default.xml \
-  --repo-url=https://gitee.com/spacemit-robotics/git-repo \
   -g core,model_zoo_rl,peripherals,unitree-go2
 repo sync -j4
 ```
 
-`-g` 选择 SDK 基础仓库、RL 推理、外设组件组和 Go2 应用，无需下载全量 SDK。`peripherals` 包含外设组内的驱动仓库，实际构建由 Go2 target 选择电机、IMU、SBUS 和 LED 组件。只克隆本应用仓库不足以完成 SDK 构建。
+已有基础运控 SDK 时，在 SDK 根目录用 `-g go2-agent` 重新执行上述 `repo init` 命令，再执行 `repo sync -j4` 补齐双目组件。同步后确认 `middleware/ros2/slam/spacemit-vslam` 目录存在。
+
+`peripherals` 包含外设组内的驱动仓库，实际构建由 Go2 target 选择电机、IMU、SBUS 和 LED 组件。只克隆本应用仓库不足以完成 SDK 构建。
 
 已有完整 SDK 时保留原来的分组，在原目录执行 `repo sync -j4` 更新即可。新目录需要修改源码时，可在同步后执行 `repo start robot-dev --all` 创建开发分支。下载中断后重新执行 `repo sync -j4` 续传。
 
@@ -227,7 +234,7 @@ ROS 2 及组件依赖由 SDK 构建环境和应用的 `package.xml` 管理。Wi-
 
 | 功能 | ONNX 文件 |
 | --- | --- |
-| 平地行走、导航和 AI | `go2_blind_rough.onnx` |
+| 平地行走、导航、AI 和跟随 | `go2_blind_rough.onnx` |
 | 综合地形 | `go2_terrain.onnx` |
 | 手动 SuperMimic | `go2_supermimic_rough.onnx` |
 | 招手 | `go2_wave.onnx` |
@@ -460,6 +467,61 @@ Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2
 
 停止时先让机器狗蹲下，再在启动终端按 `Ctrl+C`。
 
+#### 双目跟随（可选）
+
+跟随沿用 `go2_blind_rough.onnx`。人体检测使用 [SpacemiT YOLOv8n](https://github.com/spacemit-com/model-zoo-vision/tree/main/examples/yolov8) 的 [`yolov8n_352x640_no_dfl.q.onnx`](https://archive.spacemit.com/spacemit-ai/model_zoo/vision/yolov8/yolov8n_352x640_no_dfl.q.onnx)（640×352，9 路输出），跟踪使用 [SpacemiT AVTrack Depth6](https://github.com/spacemit-com/model-zoo-vision/blob/main/examples/avtrack/scripts/download_models.sh)。两份权重从 SpacemiT 官方模型站下载。脚本按 `model_manifest.person_follow` 校验文件大小和 SHA-256，默认保存在 Git 忽略的 `policy/` 目录，构建时随应用安装。
+
+按 3.1 节从 [SpacemiT Robot SDK 的 GitHub 清单](https://github.com/spacemit-robotics/manifest)同步 `go2-agent` 分组，按 [ros2_spacemit_vslam](https://github.com/spacemit-robotics/ros2_spacemit_vslam) 的说明安装依赖。构建 WebRTC 网关需要 Go 1.26.3 或更高版本。相机、LAS2、`common`、`mpp_msgs`、`rtsp_preview` 和 `libspacemit_mpp.so.1` 需来自同一套 SDK。跟随还需要 OpenCV 的 core、imgproc 和 calib3d 模块，以及 ROS 2 tf2。
+
+用双目项目的相机模板配置 `$HOME/camera.json`，指定本机设备，保留 4000×1200 全幅流和 640×400 左目流。`calibration.file` 指向这台相机的标定文件，跟随和 LAS2 共用该文件。核对导航桥的 `stereo_navigation.yaml` 中的安装位姿。若相机报 `SYS_ConfigStreamDmaBufPool` 不可用，请按当前 MPP 能力将相机配置中的 `buffers.decoder_input_pool.enabled` 设为 `false`。
+
+完成 3.4 节的首次构建后，在同一 SDK 环境中执行以下命令。LAS2 使用双目项目的下载脚本，默认保存到 `$HOME/.cache/models/vision/`。
+
+```bash
+cd /root/spacemit_robot/middleware/ros2/slam/spacemit-vslam
+python3 tools/build.py --check
+gateway="$HOME/rtsp-preview-webrtc-gateway"
+(cd src/rtsp_preview/webrtc_gateway && go build -trimpath -mod=readonly -o "$gateway" .)
+mm --with-deps -j2 -DRTSP_PREVIEW_WEBRTC_GATEWAY_BINARY="$gateway"
+sros2_setup
+bash tools/download_navigation_models.sh --las2-only
+cd /root/spacemit_robot/application/ros2/unitree-go2
+python3 scripts/download_models_go2.py --follow
+python3 scripts/download_models_go2.py --follow --check
+mm -j3 -DGO2_BUILD_PERSON_FOLLOW=ON
+cd /root/spacemit_robot
+bash build/build.sh deploy-rootfs
+export GO2_PERSON_FOLLOW=true
+```
+
+先退出占用双目的导航和预览程序，再在同一终端按 5.1 节启动。使用其他路径时，`GO2_PERSON_FOLLOW_NAVIGATION_ROOT` 指向含 `camera.json` 的目录，`LAS2_MODEL_PATH` 指向 LAS2 权重，`GO2_PERSON_FOLLOW_MODELS` 对应下载时指定的 `--output` 目录。
+
+**导航优先。** 导航档或实时导航程序运行时，网页和遥控器都无法开启跟随。跟随期间切到导航档，或检测到导航服务、实时 `ros2 launch bringup navigation_launch.py` 进程或 `navigation_bridge` 对 `/las2/depth_desc` 的订阅时，Go2 会清除跟随速度，关闭预览并释放双目相机。独立启动导航不会自动授予底盘控制权。切换前请先关闭跟随画面，避免导航在相机释放前打开设备。退出导航后需手动重新开启跟随。
+
+跟随会话、检测、跟踪和避障共用 CPU0、1、5。双目相机、左目编码器和 WebRTC 网关使用 CPU2，LAS2 使用 CPU4。LAS2 的 A100 推理线程使用 Linux CPU8、9，YOLO 和 AVTrack 使用 CPU10、11。手动启动时可用 `GO2_PERSON_FOLLOW_CPUS` 覆盖会话和跟随节点的 CPU 列表。
+
+视频由左目独立编码，经 WebRTC 送往浏览器。检测与跟踪使用左目画面，按曝光时间匹配 LAS2 深度。网页在原始左目画面上叠加检测结果，检测结果超过 250 毫秒未更新时清除框。视频停帧时隐藏画面和检测框，连续 4 秒没有新帧时自动重连视频。深度过期时速度回零，画面可继续播放。
+
+可选的电子防抖使用 [SpacemiT perception/eis](https://github.com/spacemit-robotics/perception/tree/e76fd414a26188f612679f22c387204bbdb4d0da/eis) 的姿态平滑和鱼眼投影代码。构建跟随时追加 `-DGO2_EIS_SOURCE=/绝对路径/perception/eis`，启动前设置 `export GO2_FOLLOW_EIS=true`。使用 systemd 时，在跟随配置的 `[Service]` 下添加 `Environment=GO2_FOLLOW_EIS=true`。该功能需要 OpenCL、640×400 左目鱼眼图像、相机原始 IMU 数据和联合标定参数 `T_cam_imu`、`timeshift_cam_imu`。
+
+在网页第 4 页点防抖按钮可切换原图和防抖画面。开启后，VQF 逐条融合相机的陀螺仪和加速度计数据，Gyroflow 按 60 Hz 采样姿态轨迹，使用最近 5 秒的历史和 100 毫秒的 IMU 前瞻。启动时先用已有历史，无需等满 5 秒。防抖预览会额外延迟约 100 毫秒，在 60 FPS 下约为 6 帧。显示“防抖待命”时输出原图。检测、跟踪、测距和避障始终使用实时原始数据。
+
+开启防抖后，预览按曝光时间从双目原图中选取 1920×1200 左目，按鱼眼标定和姿态映射直接采样到 640×400。原图缺失时使用同帧的 640×400 左目。动态裁剪按画面边缘覆盖范围调整视野，最大放大倍率为 1.3 倍，放宽视野的时间常数为 4 秒，姿态响应时间常数为 45 毫秒。人物框使用对应帧的姿态和视野投影到预览。当前每帧使用一个姿态，未启用滚动快门逐行补偿。
+
+1. 站立后在网页第 4 页点“打开跟随画面”。此时进入平地行走模式，仍可用摇杆。相机等待 LAS2 深度模型初始化完成后启动。画面出现后，确认人物框和距离。手动预览时绕障不接管摇杆。
+2. 点“开始跟随”交给跟随程序。目标距离约为 1 米。目标过近时机器狗可能后退，前后均需留出空间。自动跟随使用前向双目深度判断障碍，尝试绕行、侧移或减速停车。相机看不到后方，也无法覆盖所有侧面和近处盲区。目标丢失后会减速停下，恢复检测时可能重新选中靠近画面中心的其他人。
+3. 点“停止跟随”回到手动预览，点“关闭跟随画面”回到站立。切换其他模式会关闭预览。网页心跳只在打开预览和启动跟随时检查。**关闭网页或 Wi-Fi 断开后，已启动的机载自动跟随仍会继续。** 离开前请先停止跟随，断网时可用遥控器接管。目标丢失或深度超时会使跟随速度归零，恢复后可能重新跟随。紧急情况下使用“紧急制动”。
+
+机载运控状态（`/go2/status`）中断 0.6 秒后，跟随会话停止相机和推理。状态恢复后，网页可恢复手动预览。确认目标后再点“开始跟随”。如果运控超过 1.5 秒收不到跟随会话心跳，会关闭预览并清除跟随速度。请先恢复跟随服务，再重新打开画面。
+
+只验证检测和跟踪时，可在构建命令中再加 `-DGO2_BUILD_PERSON_FOLLOW_SIM=ON`，加载 ROS 2 环境后在应用目录执行以下命令。将 `$FOLLOW_REPO` 设为本地 `ros2_person_follow` 仓库目录。该测试需要 Python OpenCV、NumPy 和 `rosgraph_msgs`，通过独立的 ROS 2 话题回放仿真时钟、图像和模拟深度，不启动运控。建议使用 K3 上的 SpacemiT 运行库。部分 PC 版 ONNX Runtime 会因原版 AVTrack 存在重名节点而无法加载。
+
+```bash
+python3 test/person_follow_replay.py \
+  "$(ros2 pkg prefix unitree_go2)/lib/unitree_go2/person_follow_sim_node" \
+  policy "$FOLLOW_REPO/person_follow/person_follow_cv/data/test.jpg"
+```
+
 ### 5.2 热点连接
 
 先停止当前 Go2 程序，再通过 systemd 临时服务以热点模式启动，切换网络时 SSH 断开也能继续运行：
@@ -513,7 +575,7 @@ systemctl enable --now go2.service
 
 使用标准接线的 K3 CoM260 定制底板可选用下列一个配置。停止服务后，将 `config/systemd/` 中与 `robot.board_profile` 一致的文件安装为 `/etc/systemd/system/go2.service.d/affinity.conf`。USB 方案保持默认设置。
 
-两套配置都将 `go2.service` 及其子进程限制在 CPU3，包括 ROS 2、策略推理、运控、电机通信、SBUS、网页和 WebRTC。相关设备中断也绑定到 CPU3。
+两套配置都保留 `CPUAffinity=3` 和 `AllowedCPUs=3`，将运控、行走策略推理、电机通信、SBUS 和网页服务限制在 CPU3。相关设备中断也绑定到 CPU3。
 
 | 配置文件 | 电机通信方式 | 实时轮转优先级 |
 | --- | --- | --- |
@@ -521,6 +583,15 @@ systemctl enable --now go2.service
 | `new_smallcore.conf` | 小核 RPMsg | 运控 RR9，收包线程 `vq0` RR8 |
 
 中断绑定范围包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。要取消配置，先停止服务，再移除 `affinity.conf`。修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
+
+按 5.1 节完成双目跟随构建后，可在 `/etc/systemd/system/go2.service.d/follow.conf` 中启用跟随。保留原有的 `affinity.conf`。服务使用 `systemd-run` 将跟随会话单独放入 `go2-person-follow.scope`，相机和推理进程按需启动。停止 `go2.service` 时该 scope 一起停止。
+
+```ini
+[Service]
+Environment=GO2_PERSON_FOLLOW=true
+```
+
+若服务已经运行，先让机器狗蹲下，执行 `systemctl stop go2.service`。保存配置后执行 `systemctl daemon-reload`，摆好 Pose A，再执行 `systemctl start go2.service`。执行 `systemctl show go2.service go2-person-follow.scope -p Id -p AllowedCPUs`，检查主服务是否使用 CPU3，跟随 scope 是否允许 CPU0–2、4–5、8–11。
 
 ### 5.4 通过串口更换 Wi-Fi
 
@@ -587,6 +658,7 @@ B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
 | 低 | 中 | 招手 |
 | 低 | 高 | 坐下 |
 | 中 | 低 | 网页控制，无需按 C |
+| 中 | 中 | 导航（第 5 档），接收 `/cmd_vel` |
 | 中 | 高 | [AI 档，交给 Omni Agent 控制](omni-agent.md#交接控制权) |
 | 高 | 低 | 前跳 |
 | 高 | 高 | 平地行走 |
@@ -598,6 +670,8 @@ B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
 | 紧急制动 | H 高 + D，不等待动作退出，直接蹲下并进入被动 |
 | 自起 | 被动或蹲下时，H 低保持 0.5 秒 |
 | 白灯开关 | H 高 + C |
+
+启用双目跟随后，B 亮、F 低、E 中为 11 号位。H 置中后按 C 直接启动跟随，双目就绪并锁定目标后即可移动。切出 11 号位或遥控断连会退出跟随。
 
 网页档位下由网页控制，遥控器仅保留急停和白灯操作；切出后恢复遥控器控制。
 关闭遥控器或持续断连也会交给网页。G 控制的蹲下与模式表中的坐下动作不同。
@@ -695,7 +769,7 @@ ros2 topic hz /joint_states
 
 状态中显示的控制来源反映网页与遥控器的仲裁结果；直接使用 `/go2/set_mode` 和 `/cmd_vel_direct` 的终端输入不受该仲裁限制。接入外部程序时，明确由谁发送速度，避免并行使用多个输入源。
 
-平地行走、导航和 AI 共用 `walk` 策略。通过 `navigation_enabled` 和 `ai_agent_enabled` 区分当前速度来源。缺少 `go2_supermimic_rough.onnx` 时仅影响手动 SuperMimic。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
+平地行走、导航、AI 和跟随共用 `walk` 策略。通过 `navigation_enabled`、`ai_agent_enabled` 和 `person_follow_enabled` 区分当前速度来源。缺少 `go2_supermimic_rough.onnx` 时仅影响手动 SuperMimic。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
 
 ## 6. 常见问题
 

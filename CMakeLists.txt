@@ -49,9 +49,20 @@ if(GO2_INSTALL_AGENT OR go2_agent_selected)
   set(ENV{GO2_INSTALL_AGENT} ON)
 endif()
 
+option(GO2_BUILD_PERSON_FOLLOW "Build the LAS2 stereo person follower" OFF)
+option(GO2_BUILD_PERSON_FOLLOW_SIM "Build the ROS image follower for replay" OFF)
+if(GO2_BUILD_PERSON_FOLLOW_SIM)
+  set(ENV{GO2_BUILD_PERSON_FOLLOW_SIM} ON)
+endif()
+if(GO2_BUILD_PERSON_FOLLOW)
+  set(ENV{GO2_BUILD_PERSON_FOLLOW} ON)
+endif()
+
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/FollowVelocity.msg"
   "srv/SetMode.srv"
-  "srv/Calibration.srv")
+  "srv/Calibration.srv"
+  DEPENDENCIES std_msgs geometry_msgs)
 
 add_library(go2_control STATIC
   src/hardware.cpp src/controller.cpp
@@ -69,6 +80,65 @@ add_executable(sbus_teleop_node src/sbus_teleop_node.cpp)
 target_link_libraries(sbus_teleop_node components::rc_receiver ${typesupport})
 target_compile_options(sbus_teleop_node PRIVATE -Wall -Wextra -Wpedantic)
 ament_target_dependencies(sbus_teleop_node rclcpp rcl_interfaces geometry_msgs std_msgs std_srvs)
+if(GO2_BUILD_PERSON_FOLLOW OR GO2_BUILD_PERSON_FOLLOW_SIM)
+  find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d)
+  find_package(tf2 REQUIRED)
+  function(add_person_follow_target target)
+    add_executable(${target} src/person_follow_node.cpp)
+    target_include_directories(${target} PRIVATE ${OpenCV_INCLUDE_DIRS}
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../../components/model_zoo/rl/src)
+    ament_target_dependencies(${target} rclcpp geometry_msgs sensor_msgs std_msgs tf2)
+    target_link_libraries(${target} components::rl ${OpenCV_LIBS} nlohmann_json::nlohmann_json ${typesupport})
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    install(TARGETS ${target} DESTINATION lib/${PROJECT_NAME})
+  endfunction()
+endif()
+if(GO2_BUILD_PERSON_FOLLOW)
+  find_package(common REQUIRED)
+  find_package(mpp_msgs REQUIRED)
+  # Resolve the headers and shared library from the same merged SDK as its descriptor messages.
+  get_filename_component(follow_mpp_prefix "${mpp_msgs_DIR}/../../.." ABSOLUTE)
+  find_path(GO2_MPP_INCLUDE_DIR NAMES vb_api.h
+    PATHS "${follow_mpp_prefix}/include/spacemit_mpp/sys" NO_DEFAULT_PATH REQUIRED)
+  find_library(GO2_MPP_LIBRARY NAMES spacemit_mpp PATHS "${follow_mpp_prefix}/lib" NO_DEFAULT_PATH REQUIRED)
+  add_person_follow_target(person_follow_node)
+  target_include_directories(person_follow_node SYSTEM PRIVATE
+    "${GO2_MPP_INCLUDE_DIR}" "${GO2_MPP_INCLUDE_DIR}/..")
+  ament_target_dependencies(person_follow_node common mpp_msgs)
+  target_link_libraries(person_follow_node "${GO2_MPP_LIBRARY}")
+  install(PROGRAMS scripts/person_follow_session.py DESTINATION lib/${PROJECT_NAME})
+  set(GO2_EIS_SOURCE "" CACHE PATH "Optional SpacemiT perception/eis source directory for preview")
+  if(GO2_EIS_SOURCE)
+    find_package(OpenCL REQUIRED)
+    # Keep the GPL EIS implementation in a separate optional preview process.
+    add_library(go2_eis_core STATIC
+      "${GO2_EIS_SOURCE}/third_party/vqf/vqf.cpp"
+      "${GO2_EIS_SOURCE}/src/motion/quaternion.cpp"
+      "${GO2_EIS_SOURCE}/src/lens/fisheye.cpp"
+      "${GO2_EIS_SOURCE}/src/mapping/adaptive_zoom.cpp"
+      "${GO2_EIS_SOURCE}/src/mapping/gyroflow_map.cpp"
+      "${GO2_EIS_SOURCE}/src/mapping/rolling_shutter.cpp"
+      "${GO2_EIS_SOURCE}/src/synchronization/time_offset.cpp"
+      "${GO2_EIS_SOURCE}/src/pipeline/gyroflow_smoothing.cpp")
+    target_include_directories(go2_eis_core SYSTEM PUBLIC
+      "${GO2_EIS_SOURCE}/include" "${GO2_EIS_SOURCE}/third_party/vqf" ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(go2_eis_core PUBLIC Eigen3::Eigen ${OpenCV_LIBS})
+    add_executable(follow_eis_node src/follow_eis_node.cpp src/follow_eis_warp.cpp)
+    target_include_directories(follow_eis_node SYSTEM PRIVATE
+      "${GO2_MPP_INCLUDE_DIR}" "${GO2_MPP_INCLUDE_DIR}/..")
+    ament_target_dependencies(follow_eis_node rclcpp sensor_msgs std_msgs mpp_msgs)
+    target_link_libraries(follow_eis_node go2_eis_core nlohmann_json::nlohmann_json OpenCL::OpenCL
+      "${GO2_MPP_LIBRARY}")
+    target_compile_options(follow_eis_node PRIVATE -Wall -Wextra -Wpedantic)
+    install(TARGETS follow_eis_node DESTINATION lib/${PROJECT_NAME})
+    install(FILES "${GO2_EIS_SOURCE}/LICENSE" DESTINATION share/${PROJECT_NAME}/eis)
+    install(FILES "${GO2_EIS_SOURCE}/third_party/vqf/LICENSE" DESTINATION share/${PROJECT_NAME}/eis/vqf)
+  endif()
+endif()
+if(GO2_BUILD_PERSON_FOLLOW_SIM)
+  add_person_follow_target(person_follow_sim_node)
+  target_compile_definitions(person_follow_sim_node PRIVATE GO2_PERSON_FOLLOW_SIM)
+endif()
 add_executable(motor_brake_capture tool/calibration/motor_brake_capture.cpp)
 target_link_libraries(motor_brake_capture go2_motor Threads::Threads)
 target_compile_options(motor_brake_capture PRIVATE -Wall -Wextra -Wpedantic)
@@ -95,6 +165,23 @@ install(FILES README.md LICENSE NOTICE
         DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   set(GO2_TEST_MODEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/policy" CACHE PATH "Go2 test model assets")
+  add_executable(follow_detour_test test/follow_detour_test.cpp)
+  target_include_directories(follow_detour_test PRIVATE src)
+  target_compile_options(follow_detour_test PRIVATE -UNDEBUG)
+  add_test(NAME go2_follow_detour COMMAND follow_detour_test)
+  if(GO2_BUILD_PERSON_FOLLOW OR GO2_BUILD_PERSON_FOLLOW_SIM)
+    add_executable(follow_association_test test/follow_association_test.cpp)
+    target_include_directories(follow_association_test PRIVATE src ${OpenCV_INCLUDE_DIRS})
+    target_compile_options(follow_association_test PRIVATE -UNDEBUG)
+    add_test(NAME go2_follow_association COMMAND follow_association_test)
+  endif()
+  if(TARGET follow_eis_node)
+    add_executable(follow_eis_test test/follow_eis_test.cpp)
+    target_include_directories(follow_eis_test PRIVATE src)
+    target_link_libraries(follow_eis_test go2_eis_core)
+    target_compile_options(follow_eis_test PRIVATE -UNDEBUG)
+    add_test(NAME go2_follow_eis COMMAND follow_eis_test)
+  endif()
   add_executable(sbus_event_test test/sbus_event_test.cpp)
   target_link_libraries(sbus_event_test components::rc_receiver ${typesupport})
   target_compile_options(sbus_event_test PRIVATE -UNDEBUG)
@@ -102,6 +189,21 @@ if(BUILD_TESTING)
   add_test(NAME go2_sbus_event COMMAND sbus_event_test)
   set_tests_properties(go2_sbus_event PROPERTIES TIMEOUT 15 ENVIRONMENT "ROS_DOMAIN_ID=197;ROS_LOCALHOST_ONLY=1")
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  if(GO2_BUILD_PERSON_FOLLOW_SIM)
+    set(GO2_REPLAY_IMAGE "" CACHE FILEPATH "SpacemiT person-follow test.jpg for offline replay")
+    if(GO2_REPLAY_IMAGE)
+      add_test(NAME go2_follow_replay COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/person_follow_replay.py $<TARGET_FILE:person_follow_sim_node>
+        "${GO2_TEST_MODEL_DIR}" "${GO2_REPLAY_IMAGE}")
+      set_tests_properties(go2_follow_replay PROPERTIES RUN_SERIAL TRUE TIMEOUT 90
+        ENVIRONMENT "ROS_DOMAIN_ID=196;ROS_LOCALHOST_ONLY=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+    endif()
+  endif()
+  add_test(NAME go2_follow_control COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/follow_control_test.py $<TARGET_FILE:go2_node> "${GO2_TEST_MODEL_DIR}")
+  # Four separate ROS discovery cycles share this test. Avoid contention with other mock controllers.
+  set_tests_properties(go2_follow_control PROPERTIES RUN_SERIAL TRUE TIMEOUT 90
+    ENVIRONMENT "ROS_DOMAIN_ID=195;ROS_LOCALHOST_ONLY=1;LD_PRELOAD=$<TARGET_FILE:no_hardware_io>")
   add_test(NAME go2_agent_dependencies COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/agent_dependencies_test.py)
   add_test(NAME go2_web_teleop COMMAND ${Python3_EXECUTABLE}
