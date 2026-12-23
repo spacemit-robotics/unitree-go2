@@ -85,6 +85,16 @@ def rotation_delta(direction, angle_deg):
     return math.radians(angle_deg) * (-1 if direction == 'clockwise' else 1)
 
 
+def request_walk(service, go2):
+    """Skills leave ai_agent. Ask for it again unless we still drive; True while the go2 has to get there."""
+    if service.ownership.drives(go2):
+        return False
+    reply = service.request_mode('ai_agent')
+    if not reply.accepted and not reply.unknown:  # no reply: entering times out if it never happens (E-8)
+        raise RuntimeRejected(reply.message if reply.message in ("stop_latched", "not_owned") else "go2_rejected")
+    return True
+
+
 def move_delta(direction, distance_m):
     """(unit body-frame axis, distance) for a straight walk or sidestep request."""
     if direction not in MOVE_DIRECTIONS:
@@ -124,13 +134,7 @@ class VelocityRunner:
             raise RuntimeRejected('heading_unavailable')
         pose = dict(t.pose) if readiness.pose_fresh(t, now) else None
         track = self.begin(record, parameters, t.heading_rad, now)
-        entering = not service.ownership.drives(go2)
-        if entering:
-            reply = service.request_mode('ai_agent')
-            if not reply.accepted and not reply.unknown:  # no reply: entering times out if it never happens (E-8)
-                raise RuntimeRejected(
-                    reply.message if reply.message in ("stop_latched", "not_owned") else "go2_rejected"
-                )
+        entering = request_walk(service, go2)
         service.gate.open_for(record['action_key'], service.epoch)
         track.update(origin_pose=pose, origin_heading=t.heading_rad, heading=t.heading_rad,
                      previous_heading=t.heading_rad, started=now, leg_started=now, settled_at=None,

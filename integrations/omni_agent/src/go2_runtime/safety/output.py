@@ -36,6 +36,7 @@ class Output:
         self._relayed: tuple[str, float] | None = None   # 最后一条直通发出去的：(动作, 时刻)
         # 闸门判定和发出放在一起：停止先锁存、再出零，之后不会有一条判定在锁存前、发出在零之后的速度
         self._send_lock = threading.Lock()
+        self._follow_ticket = 0
 
     def _record(self, kind: str, name: str, values: dict[str, Any], moving: bool) -> None:
         if self.log is not None:
@@ -57,7 +58,44 @@ class Output:
     def zero(self, reason: str, now: float | None = None) -> None:
         with self._send_lock:
             self._relay = None
+            if self._follow_ticket and self.follow_pending():
+                self.link.send_follow(self._follow_ticket, False)
+            else:
+                self._follow_ticket = 0
             self._send(ZERO, reason, self.clock() if now is None else now)
+
+    def follow_pending(self) -> bool:
+        """A fresh, rotated ticket acknowledges withdrawal, even if start raced with cancel."""
+        status = self.link.status()
+        if status is not None and status.follow_agent:
+            return True
+        return bool(self._follow_ticket and (not self.ownership.fresh(status, self.clock())
+                    or status.follow_ticket == self._follow_ticket))
+
+    def follow(self, record, epoch, lease_until, now):
+        """Renew only for this action. Every sample crosses the same gate as navigation."""
+        with self._send_lock:
+            status = self.link.status()
+            ticket = record["ticket"]
+            if (not self.ownership.drives(status) or not self.ownership.fresh(status, self.clock())
+                    or not status.follow_ready or status.follow_busy or status.follow_ticket != ticket
+                    or self.clock() >= lease_until or self.gate.action_key != record["action_key"]):
+                return "follow_control_lost"
+            sample = self.link.follow_sample(status.follow_start_ns if status.follow_agent else 0)
+            msg, velocity, age = sample or (None, ZERO, 0.0)
+            if age >= 0.25:  # Native controller also checks the original observation deadline.
+                msg, velocity, age = None, ZERO, 0.0
+            velocity, reason = self.gate.forward(velocity, age, epoch, self.latch.latched, now)
+            if reason != "open":
+                return reason
+            self._relay = None
+            self._follow_ticket = ticket
+            self.link.send_follow(ticket, True, msg, velocity)
+            if msg is not None:
+                self.last_velocity = (now, *velocity, reason)
+                self._record("continuous", "agent_follow", dict(zip(("vx", "vy", "wz"), velocity)),
+                             velocity != ZERO)
+            return ""
 
     def allow_relay(self, action_key: str, now: float) -> None:
         """这个动作的功能节点可以直通到下一拍（节拍里调，每拍续）。"""

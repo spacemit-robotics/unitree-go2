@@ -29,6 +29,9 @@ class ConfigTest(unittest.TestCase):
                            ({"socket": "s", "skills_off": {"moonwalk": "不会"}}, "不认识的技能：moonwalk"),
                            ({"socket": "s", "skills_off": {"heart": " "}}, "原因"),
                            ({"socket": "s", "skills_off": ["heart"]}, "skills_off"),
+                           ({"socket": "s", "follow": {"risk_class": "high"}}, "follow.risk_class"),
+                           ({"socket": "s", "follow": {"max_duration_s": 0}}, "max_duration_s"),
+                           ({"socket": "s", "follow": {"distance_m": 1}}, "follow"),
                            ({"socket": "s", "arm_default_s": 7200}, "arm_default_s")):
             with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, words):
                 parse(raw)

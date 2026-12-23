@@ -24,7 +24,13 @@ tests:
       source build/envsetup.sh
       # The application regression opens a simulated SBUS UART. Select its
       # drivers even when the CI package build did not specify a target.
-      lunch "${CI_BUILD_TARGET:-k3-com260-unitree-go2}"
+      # The Go2 target also selects the Agent and the stereo follower, which
+      # need a full SDK build. Leave these integrations out of this suite.
+      native=$(mktemp --suffix=.json target/go2-native-XXXXXX)
+      trap 'rm -f "$native"' EXIT
+      jq 'del(.enabled_package_options["application/ros2/unitree-go2"])' \
+          "target/${CI_BUILD_TARGET:-k3-com260-unitree-go2}.json" > "$native"
+      lunch "$(basename "$native" .json)"
       # Exercise the dependency scanner used by a full SDK build before colcon.
       (
           source build/common.sh

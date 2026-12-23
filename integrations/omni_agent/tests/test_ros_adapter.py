@@ -91,11 +91,13 @@ def stub_ros(domain):
     sensor = types.ModuleType('sensor_msgs.msg')
     sensor.Imu, sensor.JointState = type('Imu', (), {}), type('JointState', (), {})
     srv = types.ModuleType('unitree_go2.srv')
+    msg = types.ModuleType('unitree_go2.msg')
+    msg.AgentFollow, msg.FollowVelocity = type('AgentFollow', (), {}), type('FollowVelocity', (), {})
     srv.SetMode = type('SetMode', (), {'Request': type('Request', (), {})})
     return {'rclpy': rclpy, 'rclpy.qos': qos, 'rclpy.executors': executors, 'std_msgs': types.ModuleType('std_msgs'),
             'std_msgs.msg': std, 'geometry_msgs': types.ModuleType('geometry_msgs'), 'geometry_msgs.msg': geometry,
             'sensor_msgs': types.ModuleType('sensor_msgs'), 'sensor_msgs.msg': sensor,
-            'unitree_go2': types.ModuleType('unitree_go2'), 'unitree_go2.srv': srv}
+            'unitree_go2': types.ModuleType('unitree_go2'), 'unitree_go2.srv': srv, 'unitree_go2.msg': msg}
 
 
 JOINTS = [f'{leg}_{part}_joint' for leg in ('FR', 'FL', 'RR', 'RL') for part in ('hip', 'thigh', 'calf')]

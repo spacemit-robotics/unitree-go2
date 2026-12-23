@@ -285,6 +285,9 @@ def _make_node(context):
 
 def generate_launch_description():
     share = Path(get_package_share_directory("unitree_go2"))
+    agent_follow = (share / "omni_agent").is_dir() and (
+        share.parents[1] / "lib/unitree_go2/person_follow_node"
+    ).is_file()
     return LaunchDescription(
         [
             DeclareLaunchArgument(
@@ -357,7 +360,9 @@ def generate_launch_description():
             DeclareLaunchArgument("sbus_invert_lateral", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument("sbus_invert_yaw", default_value="true", choices=["true", "false"]),
             DeclareLaunchArgument(
-                "person_follow", default_value=EnvironmentVariable("GO2_PERSON_FOLLOW", default_value="false"),
+                "person_follow", default_value=EnvironmentVariable(
+                    "GO2_PERSON_FOLLOW", default_value="true" if agent_follow else "false"
+                ),
                 choices=["true", "false"],
             ),
             DeclareLaunchArgument(

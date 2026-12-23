@@ -1,10 +1,11 @@
 # Go2 语音控制指南
 
-[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [切换模型](#切换模型) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
+[首次安装](#首次安装) · [日常启动](#日常启动) · [语音试用](#验证语音) · [人员跟随](#人员跟随) · [切换模型](#切换模型) · [大模型 API](#接入大模型) · [地点导航](#标定地点和语音导航) · [排障](#常见问题)
 
 | 想做什么 | 需要准备 |
 | --- | --- |
 | 唤醒、前进、转向、坐下 | K3 本地语音，免 API 密钥 |
+| 说“跟着我” | 已标定的双目相机，免地图和 API 密钥 |
 | 对话、多步任务 | 大模型 API |
 | 标记地点 | 双目相机、IMU、标定和已定位的场地地图，免 API 密钥 |
 | 说“去前台” | 在上述基础上启用大模型 API、PCT 导航并标记前台，无需视觉大模型或拍照服务 |
@@ -13,9 +14,9 @@
 
 ## 首次安装
 
-在联网的 K3（Bianbu）上准备麦克风、扬声器、遥控器，以及 Git、repo、Python 3.11+、ROS 2 Humble 和 [Go2 软件依赖](usage.md#32-软件依赖)。整机目标还需要 `spacemit-onnxruntime` ≥ 2.0.8、`mpp`、`libjpeg-dev` 和 `pkg-config`。
+在联网的 K3（Bianbu）上准备麦克风、扬声器、遥控器，以及 Git、repo、Python 3.11+、ROS 2 Humble 和 [Go2 软件依赖](usage.md#32-软件依赖)。构建还需要 `spacemit-onnxruntime` ≥ 2.0.8、`mpp`、`libjpeg-dev` 和 `pkg-config`。
 
-在空目录中用 Bash 编译。整机目标包含定位、导航和快照节点。普通 Go2 目标不含 Agent，`m -C` 会跳过 ROS 2 包。允许 SDK 自动安装缺少的系统依赖时，可用 `AUTO_INSTALL_DEPS=yes m -j2`。
+在空目录中用 Bash 编译。Go2 目标包含运控、定位、导航、快照、双目跟随和 Agent。首次构建需下载模型和 WebRTC 网关依赖（Go 1.26.3 或更高版本）。`m -C` 会跳过 ROS 2 包。允许 SDK 自动安装缺少的系统依赖时，可用 `AUTO_INSTALL_DEPS=yes m -j2`。
 
 ```bash
 mkdir -p ~/spacemit_robot
@@ -23,7 +24,7 @@ cd ~/spacemit_robot
 repo init -u https://github.com/spacemit-robotics/manifest.git -b main -g go2-agent
 repo sync -j4
 source build/envsetup.sh
-lunch k3-com260-unitree-go2-agent
+lunch k3-com260-unitree-go2
 m -j2
 ```
 
@@ -78,6 +79,23 @@ sudo ./run.sh ctl status
 4. 再查 `ctl status`。确认 `latch.latched` 为 `false`，`owned`、`ready`、`motion_ready` 均为 `true`，`blockers` 为空。
 
 唤醒后说“往前走半米”，停稳后再试“左转三十度”“坐下”或“站起来”。横移距离为估算值，“往左挪一点”默认移动 **1 米**，建议说清“向左平移半米”。
+
+## 人员跟随
+
+按[双目跟随](usage.md#双目跟随可选)准备相机和标定文件。模型已随 SDK 构建准备好，无需单独编译跟随。运控默认读取运行账号的 `$HOME/camera.json`。若配置在当前用户的 `~/spacemit_vslam/config/`，可用以下命令替换[日常启动](#日常启动)里的运控命令。
+
+```bash
+sudo env GO2_PERSON_FOLLOW_NAVIGATION_ROOT="$HOME/spacemit_vslam/config" bash application/ros2/unitree-go2/scripts/start-go2.sh
+```
+
+1. 先退出导航档并结束占用双目的导航或预览程序。完成上面的控制权交接，保持 AI 档。
+2. 前后留出空间，说“小进小进，跟着我”。回答“好的”后就会开始，不再确认。相机和模型加载约需 10 秒，锁定目标后才会移动。跟随沿用原生选人逻辑，丢失后可能跟上其他人，靠得太近时可能后退。
+3. 再次唤醒即停下，也可说“小进小进，别跟了”。语音退出后仍在 AI 档。遥控接管会结束 Agent 跟随，切回 AI 档不会自动恢复。单次跟随最长 30 分钟，到时自己停下。
+4. 没能开始时会说“这件事没办成”。接了大模型可以直接问原因，也可查看运控日志。
+
+希望每次都先确认，在 `body.json` 写 `"follow": {"risk_class": "elevated"}`。确认由大模型完成，不接大模型时不能语音开启。
+
+升级保留已有配置。将[配置模板](../integrations/omni_agent/config/robot.toml)的 `[core.fast.phrases]` 一段合入 `/etc/omni-agent/robot.toml`，停稳后重启交互服务。
 
 ## 结束使用
 
@@ -154,7 +172,7 @@ sudo bin/go2-agent check --probe-planner
 
 ## 标定地点和语音导航
 
-整机目标已编入导航。新设备按[启动地图导航](../integrations/omni_agent/README.md#启动地图导航)准备模型、相机标定和地图。用遥控器让狗站稳，关闭 AI 和导航档，再单独启动 `saved_map`。只运行 `local` 无法按地名导航。
+Go2 目标已编入导航。新设备按[启动地图导航](../integrations/omni_agent/README.md#启动地图导航)准备模型、相机标定和地图。用遥控器让狗站稳，关闭 AI 和导航档，再单独启动 `saved_map`。只运行 `local` 无法按地名导航。
 
 [停止交互服务](#结束使用)后，替换 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成现场地图标识。这个字段只绑定地名表，地图由导航进程加载。`face_on_arrival` 中的地点到达后会转向标定朝向。
 

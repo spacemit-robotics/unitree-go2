@@ -25,6 +25,7 @@ from .server import Server, run_daemon
 log = logging.getLogger("go2_runtime")
 READY_TIMEOUT_S = 10.0
 ROS_MODULES = (("rclpy", "ROS 2"), ("unitree_go2.srv", "unitree-go2 的消息"),
+               ("unitree_go2.msg", "跟随控制消息"),
                ("std_msgs.msg", "ROS 2 的消息"),
                ("geometry_msgs.msg", "ROS 2 的消息"), ("sensor_msgs.msg", "ROS 2 的消息"))
 

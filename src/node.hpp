@@ -14,6 +14,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include "unitree_go2/msg/follow_velocity.hpp"
+#include "unitree_go2/msg/agent_follow.hpp"
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -40,6 +41,9 @@ class Node final : public rclcpp::Node {
     void publish_status();
     void update_lights();
     void update_input_control(TimePoint now);
+    void apply_follow_velocity(const unitree_go2::msg::FollowVelocity& command, TimePoint received);
+    void agent_follow(const unitree_go2::msg::AgentFollow& request);
+    void end_agent_follow(TimePoint now);
     bool apply_lights();
     std::unique_ptr<led_dev, decltype(&led_free)> leds_{nullptr, led_free};
     std::string input_source_, light_fault_;
@@ -89,17 +93,21 @@ class Node final : public rclcpp::Node {
     std::array<std::string, kNumGo2Legs> native_uart_devices_{};
     double period_sum_ms_{0}, period_max_ms_{0};
     std::atomic<double> inference_ms_{0};
-    enum class FollowSource { kNone, kWeb, kSbus };
+    enum class FollowSource { kNone, kWeb, kSbus, kAgent };
     bool person_follow_enabled_{false};
     std::atomic<bool> follow_preview_{false};
     std::atomic<FollowSource> follow_source_{FollowSource::kNone};
     std::atomic<int64_t> follow_start_ns_{0};
     std::atomic<int64_t> follow_command_ns_{0};
     rclcpp::Subscription<unitree_go2::msg::FollowVelocity>::SharedPtr person_follow_velocity_sub_;
+    rclcpp::Subscription<unitree_go2::msg::AgentFollow>::SharedPtr agent_follow_sub_;
+    std::atomic<int64_t> agent_ticket_{0};
+    TimePoint agent_deadline_{};
+    int64_t agent_stamp_ns_{0};
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr navigation_busy_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr follow_session_sub_;
     TimePoint follow_session_at_{};
-    bool follow_session_ok_{false};
+    std::atomic<bool> follow_session_ok_{false};
     std::atomic<bool> navigation_busy_{false};
     std::atomic<bool> navigation_mode_{false};
     std::atomic<bool> ai_agent_mode_{false};

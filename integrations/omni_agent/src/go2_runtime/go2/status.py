@@ -136,6 +136,11 @@ class Go2Status:
     received_at: float       # monotonic seconds when this runtime received the message
     board_profile: str = ''
     backend: str = ''
+    follow_ready: bool = False
+    follow_busy: bool = False
+    follow_agent: bool = False
+    follow_ticket: int = 0
+    follow_start_ns: int = 0
 
     @classmethod
     def from_json(cls, text, received_at):
@@ -163,6 +168,10 @@ class Go2Status:
             mode = _text(fields, 'mode')
             if not mode:
                 raise ValueError('mode')
+            ticket = fields.get("person_follow_ticket", 0)
+            start = fields.get("person_follow_start_ns", 0)
+            if any(type(value) is not int or not 0 <= value < 2**63 for value in (ticket, start)):
+                raise ValueError("invalid follow session")
             return cls(robot=_text(fields, 'robot'), ros_domain_id=domain, mode=mode,
                        protective_crouch=_bool(fields, 'protective_crouch'), reason=_text(fields, 'reason'),
                        navigation_enabled=_bool(fields, 'navigation_enabled'),
@@ -170,7 +179,11 @@ class Go2Status:
                        calibration_active=_bool(fields, 'calibration_active'), imu_valid=_bool(fields, 'imu_valid'),
                        imu_age_ms=_number(fields.get('imu_age_ms', -1.0)), joints=parsed, leg_errors=tuple(legs),
                        received_at=float(received_at), board_profile=_text(fields, 'board_profile', ''),
-                       backend=_text(fields, 'backend', ''))
+                       backend=_text(fields, 'backend', ''),
+                       follow_ready=fields.get("person_follow_ready") is True,
+                       follow_busy=fields.get("person_follow_navigation_busy") is True,
+                       follow_agent=fields.get("person_follow_agent") is True,
+                       follow_ticket=ticket, follow_start_ns=start)
         except (KeyError, TypeError, AttributeError, ValueError) as exc:
             raise ValueError('malformed_go2_status') from exc
 
