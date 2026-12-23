@@ -4,7 +4,7 @@
 物料清单、接线、SDK 下载和完整配置与标定流程见 [使用说明](docs/usage.md)。
 小核模式需预装匹配的 G2MR v2 电机服务固件，模型推理仍在 Linux 大核运行。
 
-**语音控制请看 [Omni Agent 使用指南](docs/omni-agent.md)**。下方的普通运控流程不会启动 Agent。
+**语音控制请看 [Omni Agent 使用指南](docs/omni-agent.md)**。下方的运控流程不会启动 Agent。
 
 [日常启动](docs/omni-agent.md#日常启动) · [配置大模型 API](docs/omni-agent.md#接入大模型) · [地点标定与导航](docs/omni-agent.md#标定地点和语音导航) · [开发者接入](integrations/omni_agent/README.md)
 
@@ -183,9 +183,7 @@ ros2 service call /go2/set_mode unitree_go2/srv/SetMode '{mode: stand}'
 
 ## 首次准备
 
-要使用语音控制，请按 [Agent 首次安装](docs/omni-agent.md#首次安装) 选择整机目标。以下命令仅构建普通运控。
-
-应用放在 SDK 的 `application/ros2/unitree-go2`。在 K3 上下载模型并构建：
+应用放在 SDK 的 `application/ros2/unitree-go2`。先按[使用说明](docs/usage.md#31-下载-sdk)同步 `go2-agent` 分组，再在 K3 上下载模型并构建。同一个目标包含运控、双目跟随、导航和语音控制：
 
 ```bash
 cd /root/spacemit_robot
@@ -202,8 +200,7 @@ m
 摄像头预览需要 FFmpeg 和 [MediaMTX riscv64](https://github.com/Fitz8863/spacemit-mediamtx/releases/tag/v1.20.1-riscv64)，
 将 `mediamtx` 放入 `/usr/local/bin/`。
 
-[可选的双目跟随](docs/usage.md#双目跟随可选)使用 SpacemiT 的双目 SDK 和 WebRTC 网关。
-按说明运行 `python3 scripts/download_models_go2.py --follow` 下载并校验检测与跟踪权重。
+双目跟随需先[配置相机和标定](docs/usage.md#双目跟随可选)。语音控制另按 [Agent 首次安装](docs/omni-agent.md#首次安装)部署，之后可[用语音开启和退出跟随](docs/omni-agent.md#人员跟随)。
 
 ## 许可
 

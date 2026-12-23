@@ -184,8 +184,12 @@ class PersonFollowSession(Node):
         models = self.models
         detector = models / "yolov8n_352x640_no_dfl.q.onnx"
         tracker = models / "avtrack_deit_depth6.q.onnx"
-        depth = Path(os.getenv("LAS2_MODEL_PATH", Path.home() / ".cache/models/vision/LAS2_M_288x384.fp16.onnx"))
-        app = Path(get_package_prefix("unitree_go2")) / "lib/unitree_go2/person_follow_node"
+        prefix = Path(get_package_prefix("unitree_go2"))
+        depth = prefix / "models/vision/LAS2_M_288x384.fp16.onnx"
+        if not depth.is_file():
+            depth = Path.home() / ".cache/models/vision" / depth.name
+        depth = Path(os.getenv("LAS2_MODEL_PATH", depth))
+        app = prefix / "lib/unitree_go2/person_follow_node"
         camera = self.root / "camera.json"
         config = json.loads(camera.read_text())
         calibration = camera.parent / config["calibration"]["file"]

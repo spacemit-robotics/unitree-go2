@@ -72,6 +72,13 @@ class Navigation:
 
 
 @dataclass(frozen=True)
+class Follow:
+    """follow_person（actions/follow.py）。跟随本身是运控的双目跟随，这里只有大脑这一侧的两项。"""
+    risk_class: str = "normal"              # normal：说了就跟；elevated：快脑不做，慢脑要确认
+    max_duration_s: float = 1800.0          # 一次最长跟多久，到了自己停下
+
+
+@dataclass(frozen=True)
 class Direct:
     """相机的所有者（导航栈）没在跑时，runtime 自己开相机取一张（camera/direct.py）。默认值是 go2 上的双目相机
     （左右目拼成一张 4000×1200 的 MJPEG）和导航栈 camera-live.json 里 left 那一路：裁 x=2080 起 1920×1200，出 640×400，
@@ -123,6 +130,7 @@ class Config:
     limits: VelocityLimits = field(default_factory=VelocityLimits)
     topics: Topics = field(default_factory=Topics)
     navigation: Navigation = field(default_factory=Navigation)
+    follow: Follow = field(default_factory=Follow)
     camera: Camera = field(default_factory=Camera)
     # 这只狗上关掉的技能：capability_id → 原因（给用户听的话）。关掉的照样列在能力里，available 为假、带这个原因，
     # 慢脑能照实说"为什么做不了"。用在：这只狗的 go2 版本不让做的（比心），这只狗的硬件不适合做的（背着相机翻跟头）。
@@ -209,10 +217,17 @@ def parse(raw: Any) -> Config:
         raise ValueError(
             "navigation.topics.velocity 不能是 topics.ai_agent_velocity：那是 runtime 自己发的，订阅它会自己转发自己"
         )
+    follow = raw.get("follow", {})
+    if not isinstance(follow, dict) or set(follow) - {f.name for f in fields(Follow)}:
+        raise ValueError("follow 要是对象，只有 risk_class、max_duration_s 两项")
+    if follow.get("risk_class", "normal") not in ("normal", "elevated"):
+        raise ValueError("follow.risk_class 要是 normal / elevated")
+    _number(follow, "max_duration_s", 10, 1800)
     camera = _camera(raw.get("camera", {}))
-    rest = {k: v for k, v in raw.items() if k not in ("limits", "topics", "operator_uids", "navigation", "camera")}
+    rest = {k: v for k, v in raw.items()
+            if k not in ("limits", "topics", "operator_uids", "navigation", "follow", "camera")}
     return Config(**rest, operator_uids=tuple(uids), limits=limits, topics=topics, navigation=navigation,
-                  camera=camera)
+                  follow=Follow(**follow), camera=camera)
 
 
 def _navigation(raw: Any) -> Navigation:

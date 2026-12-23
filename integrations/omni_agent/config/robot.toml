@@ -48,6 +48,19 @@ beyond = ["跳", "舞", "空翻", "跟头", "筋斗", "翻滚", "打滚", "倒�
 "好下" = "趴下"
 "爬下" = "趴下"
 
+# 整句口令，不接大模型也能用。"stop" 和说"停下"一样。
+[core.fast.phrases]
+"跟着我" = "body:follow_person"
+"跟我走" = "body:follow_person"
+"开始跟随" = "body:follow_person"
+"开启跟随" = "body:follow_person"
+"停止跟随" = "stop"
+"退出跟随" = "stop"
+"结束跟随" = "stop"
+"取消跟随" = "stop"
+"别跟了" = "stop"
+"别跟着我了" = "stop"
+
 # 按本机支持图像输入的模型填写，LLM_API_KEY 单独放在 secrets.env。
 [planner.model]
 base_url = "http://127.0.0.1:8000/v1"

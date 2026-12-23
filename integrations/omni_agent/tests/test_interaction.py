@@ -44,6 +44,41 @@ class TextInteractionTests(ServerCase):
     async def test_chat_move_and_stop(self):
         await self.check_move_and_stop("往前走两米", "forward", 2.0)
 
+    async def test_offline_follow_and_exit(self):
+        from go2_runtime.actions.follow import FollowRunner
+        from test_follow import FollowLink
+
+        await self.start()
+        link = FollowLink(self.body.link)
+        self.body.runners["follow_person"] = FollowRunner(self.body.link, self.body.config.follow)
+        chat = await self.local_chat()
+
+        async def say(text):
+            chat.stdin.write((text + "\n").encode())
+            await chat.stdin.drain()
+
+        link.busy = True
+        self.body.capabilities_changed()
+        await asyncio.sleep(0.1)
+        await say("跟着我")
+        self.assertIn("退出导航", (await asyncio.wait_for(chat.stdout.readline(), 5)).decode())
+        link.busy = False
+        self.body.capabilities_changed()
+        await asyncio.sleep(0.1)
+        await say("跟着我")
+        await self.wait_for(chat, "actions.list", lambda s: link.enabled and s["actions"])
+        self.assertIn("好的", (await asyncio.wait_for(chat.stdout.readline(), 5)).decode())
+        await say("别跟了")
+        ended = await self.wait_for(chat, "actions.list", lambda s: s["actions"][0]["finished_at"])
+        action, = ended["actions"]
+        self.assertEqual((action["capability_id"], action["state"], action["halted"]),
+                         ("follow_person", "canceled", True))
+        self.assertFalse(link.enabled)
+        self.assertTrue(self.body.ownership.owned)
+        self.assertIn("停下了", (await asyncio.wait_for(chat.stdout.readline(), 5)).decode())
+        await say("/quit")
+        self.assertEqual(await asyncio.wait_for(chat.wait(), 5), 0)
+
     async def test_sidestep_defaults_to_one_metre(self):
         await self.check_move_and_stop("往左挪一点", "left", 1.0)
 
@@ -52,6 +87,10 @@ class TextInteractionTests(ServerCase):
 
     async def check_move_and_stop(self, text, direction, distance_m):
         await self.start()
+        chat = await self.local_chat()
+        await self.drive_and_stop(chat, text, direction, distance_m)
+
+    async def local_chat(self):
         # 复用产品的快脑规则。只连接本次测试创建的假身体，不加载语音、判断服务和慢脑。
         site = self.dir / "robot.toml"
         rules = (HERE / "config/robot.toml").read_text().split("[core.fast]", 1)[1].split("[planner.model]", 1)[0]
@@ -64,6 +103,9 @@ class TextInteractionTests(ServerCase):
                             and (self.dir / "run/omni-agent/text.sock").exists())
         chat = await self.launch("chat", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         self.assertTrue(await asyncio.wait_for(chat.stdout.readline(), 5))
+        return chat
+
+    async def drive_and_stop(self, chat, text, direction, distance_m):
         chat.stdin.write((text + "\n").encode())
         await chat.stdin.drain()
         active = await self.wait_for(

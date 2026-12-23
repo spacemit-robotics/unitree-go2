@@ -16,9 +16,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import rclpy
+import yaml
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import Bool, Int32, String
-from unitree_go2.msg import FollowVelocity
+from unitree_go2.msg import AgentFollow, FollowVelocity
 from unitree_go2.srv import SetMode
 
 
@@ -92,14 +93,31 @@ def check_navigation_guard():
         assert node.navigation_busy
 
 
-def check(node, executable, models, scenario):
+def mock_policy(directory):
+    # Mock motors copy each target straight back as feedback, without inertia
+    # or ground contact. Keep them at the nominal pose during ownership tests.
+    source = Path(__file__).resolve().parents[1] / "config/policies.yaml"
+    config = yaml.safe_load(source.read_text())
+    config["rl_policy"]["onnx_infer"]["policies"]["walk"]["action_scale"] = 0.0
+    for mode in config["go2_modes"].values():
+        if motion := mode.get("motion"):
+            motion["path"] = str((source.parent / motion["path"]).resolve())
+    path = Path(directory) / "policies.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def check(node, executable, models, scenario, directory):
     prefix = f"/follow_control_{os.getpid()}_{scenario}/"
     # Exercise the handoff while the simulated controller is in FixStand.
     args = [executable, "--ros-args", "-p", "backend:=mock", "-p", "teleop_source:=any",
             "-p", "person_follow_enabled:=true", "-p", "stand_duration_sec:=5.0",
             "-p", "motion_log_path:=/dev/null", "-p", f"model_path:={models}"]
-    for topic in ("status", "web_alive", "sbus_slot", "set_mode_web", "set_mode_rc", "person_follow/cmd_vel",
-                  "person_follow/navigation_busy", "person_follow/session_alive"):
+    if scenario == "agent":
+        args.extend(["-p", f"policy_config:={mock_policy(directory)}"])
+    for topic in ("status", "web_alive", "sbus_slot", "sbus_alive", "set_mode_web", "set_mode_rc",
+                  "person_follow/cmd_vel", "person_follow/navigation_busy", "person_follow/session_alive",
+                  "person_follow/agent"):
         args.extend(["-r", f"/go2/{topic}:={prefix}{topic}"])
     args.extend(["-r", f"/cmd_vel_direct:={prefix}direct"])
     state = {}
@@ -112,6 +130,7 @@ def check(node, executable, models, scenario):
     busy = node.create_publisher(Bool, prefix + "person_follow/navigation_busy", qos)
     health = node.create_publisher(Bool, prefix + "person_follow/session_alive", 1)
     commands = node.create_publisher(FollowVelocity, prefix + "person_follow/cmd_vel", 1)
+    grants = node.create_publisher(AgentFollow, prefix + "person_follow/agent", 1)
     supervisor = node.create_timer(0.10, lambda: health.publish(Bool(data=True)))
     child = subprocess.Popen(args)
 
@@ -151,6 +170,100 @@ def check(node, executable, models, scenario):
                  and health.get_subscription_count() and alive.get_subscription_count()
                  and slot.get_subscription_count() and commands.get_subscription_count(), timeout=15)
         assert state["backend"] == "mock"
+        if scenario == "agent":
+            radio_alive = node.create_publisher(Bool, prefix + "sbus_alive", 1)
+            selection = 6
+
+            def radio_frame():
+                slot.publish(Int32(data=selection))
+                radio_alive.publish(Bool(data=True))
+
+            frames = node.create_timer(0.04, radio_frame)
+            wait_for(lambda: state["sbus_slot"] == selection and state["control_source"] == "sbus"
+                     and state["person_follow_ready"]
+                     and grants.get_subscription_count())
+            mode("ai_agent", radio)
+            wait_for(lambda: state["mode"] == "walk" and state["ai_agent_enabled"], timeout=10)
+            ticket = state["person_follow_ticket"]
+            assert ticket > 0
+            velocity = FollowVelocity()
+
+            def renew(enable=True):
+                grants.publish(AgentFollow(ticket=ticket, enable=enable, command=velocity,
+                                           stamp_ns=node.get_clock().now().nanoseconds))
+
+            # Withdrawal wins even if the first grant is still in transit.
+            renew(False)
+            wait_for(lambda: state["person_follow_ticket"] != ticket)
+            grants_timer = node.create_timer(0.04, renew)
+            end = time.monotonic() + 0.4
+            wait_for(lambda: time.monotonic() >= end)
+            assert not state["person_follow_enabled"] and state["ai_agent_enabled"]
+            ticket = state["person_follow_ticket"]
+            wait_for(lambda: state["person_follow_agent"])
+            session = state["person_follow_start_ns"]
+            assert session and state["ai_agent_enabled"]
+            # No direct path for raw candidates, stale depth or a command from another session.
+            raw = send_velocity(session)
+            velocity.start_ns = session
+            velocity.header.stamp = node.get_clock().now().to_msg()
+            velocity.observation_ns = raw - 500_000_000
+            velocity.twist.linear.x = 0.21
+            end = time.monotonic() + 0.45
+            wait_for(lambda: time.monotonic() >= end)
+            assert state["person_follow_command_ns"] == 0
+            fresh = node.get_clock().now()
+            velocity.header.stamp = fresh.to_msg()
+            velocity.observation_ns = fresh.nanoseconds
+            wait_for(lambda: state["person_follow_command_ns"] == fresh.nanoseconds)
+            renew(False)
+            wait_for(lambda: not state["person_follow_enabled"])
+            assert state["ai_agent_enabled"] and state["person_follow_ticket"] != ticket
+            # The timer is still publishing the old ticket. It cannot silently reacquire.
+            end = time.monotonic() + 0.4
+            wait_for(lambda: time.monotonic() >= end)
+            assert not state["person_follow_enabled"]
+            ticket = state["person_follow_ticket"]
+            wait_for(lambda: state["person_follow_agent"])
+            assert state["person_follow_command_ns"] == 0
+            # A short stall of the agent keeps the session. Losing it ends the session for good.
+            session = state["person_follow_start_ns"]
+            grants_timer.cancel()
+            end = time.monotonic() + 0.5
+            wait_for(lambda: time.monotonic() >= end)
+            assert state["person_follow_agent"]
+            grants_timer.reset()
+            end = time.monotonic() + 0.8
+            wait_for(lambda: time.monotonic() >= end)
+            assert state["person_follow_agent"] and state["person_follow_start_ns"] == session
+            grants_timer.cancel()
+            wait_for(lambda: not state["person_follow_enabled"])
+            assert state["ai_agent_enabled"] and state["person_follow_ticket"] != ticket
+            ticket = state["person_follow_ticket"]
+            grants_timer.reset()
+            wait_for(lambda: state["person_follow_agent"])
+            busy.publish(Bool(data=True))
+            wait_for(lambda: not state["person_follow_enabled"])
+            busy.publish(Bool(data=False))
+            wait_for(lambda: not state["person_follow_navigation_busy"])
+            assert not state["person_follow_enabled"]
+            ticket = state["person_follow_ticket"]
+            wait_for(lambda: state["person_follow_agent"])
+            selection = 9
+            wait_for(lambda: state["sbus_slot"] == selection)
+            mode("walk", radio)
+            wait_for(lambda: not state["ai_agent_enabled"] and not state["person_follow_enabled"])
+            assert state["person_follow_ticket"] == 0
+            selection = 6
+            wait_for(lambda: state["sbus_slot"] == selection)
+            mode("ai_agent", radio)
+            wait_for(lambda: state["ai_agent_enabled"])
+            end = time.monotonic() + 0.4
+            wait_for(lambda: time.monotonic() >= end)
+            assert state["person_follow_ticket"] != ticket and not state["person_follow_enabled"]
+            node.destroy_timer(frames)
+            node.destroy_timer(grants_timer)
+            return
         mode("person_follow_preview", accepted=False)
         enter(False)
         enter(True)
@@ -262,10 +375,11 @@ if __name__ == "__main__":
     check_navigation_guard()
     rclpy.init(args=[])
     try:
-        for scenario in ("supervisor", "handoff", "navigation", "browser"):
+        for scenario in ("agent", "supervisor", "handoff", "navigation", "browser"):
             control = rclpy.create_node("follow_control_test")
             try:
-                check(control, sys.argv[1], sys.argv[2], scenario)
+                with tempfile.TemporaryDirectory() as tmp:
+                    check(control, sys.argv[1], sys.argv[2], scenario, tmp)
                 print(f"PASS: {scenario}")
             finally:
                 control.destroy_node()
