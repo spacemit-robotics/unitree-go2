@@ -1,6 +1,6 @@
 // Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 // SPDX-License-Identifier: Apache-2.0
-#include "follow_association.hpp"
+#include "follow.hpp"
 #include <cassert>
 
 using go2::follow::Person;

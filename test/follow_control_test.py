@@ -23,11 +23,43 @@ from unitree_go2.msg import AgentFollow, FollowVelocity
 from unitree_go2.srv import SetMode
 
 
+def check_preview_profile(session):
+    root = Path(__file__).resolve().parents[1]
+    profile = root / "config/eis_edu1.yaml"
+    camera = {
+        "camera": {"fps": 60}, "streams": {"left": {"output": {"width": 640, "height": 400}}},
+        "calibration": {}, "imu": {"samples_per_frame": 10, "raw": {"ros_topic": "/imu/raw"}},
+    }
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GO2_FOLLOW_EIS_PROFILE=""):
+        calibration = Path(tmp) / "stereo.yaml"
+        source = "cam0: {T_cam_imu: [[1,0,0],[0,1,0],[0,0,1]], timeshift_cam_imu: 0.002}"
+        calibration.write_text(source)
+        _, args = session.preview_camera(camera, calibration, tmp)
+        assert "imu_shift_ms:=2.0" in args and "imu_hz:=600.0" in args and "--params-file" not in args
+        params = yaml.safe_load(profile.read_text())["go2_follow_eis"]["ros__parameters"]
+        assert params["edu_online"] is True and params["imu_hz"] == 600.0
+        for value in ("edu1", str(profile)):
+            os.environ["GO2_FOLLOW_EIS_PROFILE"] = value
+            with patch.object(session, "get_package_share_directory", return_value=str(root)):
+                config, args = session.preview_camera(camera, calibration, tmp)
+            assert args == ["--params-file", str(profile), "-r", "/camera/imu/data_raw:=/imu/raw"]
+            assert json.loads(config.read_text())["calibration"]["file"] == str(calibration)
+            assert calibration.read_text() == source
+        camera["imu"]["samples_per_frame"] = 5
+        try:
+            session.preview_camera(camera, calibration, tmp)
+        except RuntimeError as error:
+            assert "600 Hz" in str(error)
+        else:
+            raise AssertionError("EDU profile accepted an incompatible IMU rate")
+
+
 def check_navigation_guard():
     script = Path(__file__).resolve().parents[1] / "scripts/person_follow_session.py"
     spec = importlib.util.spec_from_file_location("person_follow_session", script)
     session = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(session)
+    check_preview_profile(session)
     launch_active = session.live_navigation_launch
     with tempfile.TemporaryDirectory() as tmp:
         proc = Path(tmp)

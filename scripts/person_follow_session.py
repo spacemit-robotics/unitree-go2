@@ -45,16 +45,27 @@ def preview_camera(config, calibration, directory):
     hz = float(imu.get("nominal_frequency_hz", 0) or imu.get("samples_per_frame", 0) * fps)
     if not 100 <= hz <= 4000 or not 1 <= fps <= 60:
         raise RuntimeError("画面防抖需要有效的相机和 IMU 采样率")
-    # Six frames of lookahead plus two for capture and import. More exports
-    # starve the full-resolution VDEC stream on K3 at 60 FPS.
+    params = ["-p", f"camera_from_imu:={rotation}", "-p", f"imu_shift_ms:={shift}", "-p", f"imu_hz:={hz}"]
+    profile = os.getenv("GO2_FOLLOW_EIS_PROFILE")
+    if profile:
+        if profile == "edu1":
+            profile = Path(get_package_share_directory("unitree_go2")) / "config/eis_edu1.yaml"
+        profile_path = Path(profile)
+        if not profile_path.is_file():
+            raise RuntimeError(f"缺少防抖专用配置 {profile_path}")
+        output = config["streams"]["left"]["output"]
+        if (output["width"], output["height"], fps, hz) != (640, 400, 60, 600):
+            raise RuntimeError("EDU1 防抖需要 640×400、60 FPS 左目和 600 Hz IMU")
+        # Only the preview node consumes this file. LAS2 and camera_io keep the stereo calibration.
+        params = ["--params-file", str(profile_path.resolve())]
+    # Allow six frames of lookahead for the default profile plus two for capture and import.
     buffers = config.setdefault("buffers", {})
     buffers["max_exported_pairs"] = 8
     buffers["decoder_buffer_count"] = max(16, buffers.get("decoder_buffer_count", 0))
     config["calibration"]["file"] = str(calibration.resolve())
     path = Path(directory) / "camera.json"
     path.write_text(json.dumps(config))
-    return path, ["-p", f"camera_from_imu:={rotation}", "-p", f"imu_shift_ms:={shift}",
-                  "-p", f"imu_hz:={hz}", "-r", f"/camera/imu/data_raw:={imu['raw']['ros_topic']}"]
+    return path, [*params, "-r", f"/camera/imu/data_raw:={imu['raw']['ros_topic']}"]
 
 
 def live_navigation_launch(proc=Path("/proc")):

@@ -1,13 +1,29 @@
 // Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 // SPDX-License-Identifier: Apache-2.0
-#ifndef FOLLOW_DETOUR_HPP
-#define FOLLOW_DETOUR_HPP
+#ifndef FOLLOW_HPP
+#define FOLLOW_HPP
 
+#include <chrono>
+
+namespace go2::follow {
+
+// Direct person following on the flat walking policy.
+constexpr double kForward = 1.2;
+constexpr double kTurnRate = 2.0;
+constexpr auto kVisionTimeout = std::chrono::milliseconds(250);
+// The agent renews at 20 Hz. A short stall only lets the velocity expire (kVisionTimeout).
+// Losing the agent for this long ends the session, which also closes the camera.
+constexpr auto kAgentLease = std::chrono::milliseconds(1000);
+constexpr auto kCommandPeriod = std::chrono::milliseconds(40);
+
+}  // namespace go2::follow
+
+// Control uses only the limits above. Keep vision and EIS dependencies local to their targets.
+#if defined(GO2_FOLLOW_VISION) || defined(GO2_FOLLOW_DETOUR)
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <vector>
-#include "follow_limits.hpp"
 
 namespace go2::follow {
 
@@ -417,3 +433,296 @@ struct Detour {
 
 }  // namespace go2::follow
 #endif
+
+#ifdef GO2_FOLLOW_VISION
+#include <optional>
+#include <opencv2/core/types.hpp>
+
+namespace go2::follow {
+
+struct Person {
+    cv::Rect box;
+    float score;
+    std::optional<float> depth;
+    std::optional<cv::Rect> depth_roi;
+};
+
+inline float overlap(const cv::Rect& a, const cv::Rect& b) {
+    const int intersection = (a & b).area();
+    return static_cast<float>(intersection) / std::max(1, a.area() + b.area() - intersection);
+}
+
+// LAS2 can lag RGB. Reject both splits and merges before sampling a historical torso.
+inline const Person* depth_match(const Person& person, const std::vector<Person>& current,
+    const std::vector<Person>& history) {
+    constexpr float threshold = 0.35F;
+    const Person* candidate = nullptr;
+    for (const auto& past : history) {
+        if (overlap(person.box, past.box) < threshold) continue;
+        if (candidate) return nullptr;
+        candidate = &past;
+    }
+    if (!candidate) return nullptr;
+    for (const auto& other : current) {
+        if (&other != &person && overlap(other.box, candidate->box) >= threshold) return nullptr;
+    }
+    return candidate;
+}
+
+}  // namespace go2::follow
+#endif
+
+#ifdef GO2_FOLLOW_EIS
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+#include <lens/fisheye.hpp>
+#include <mapping/adaptive_zoom.hpp>
+#include <mapping/gyroflow_map.hpp>
+#include <pipeline/gyroflow_smoothing.hpp>
+#include <vqf.hpp>
+
+namespace go2::preview {
+
+using WarpGrid = std::array<std::array<float, 2>, 41 * 26>;
+
+struct WarpMap {
+    explicit WarpMap(bool direct = false) : per_pixel(direct) {}
+    const bool per_pixel;
+    WarpGrid grid{};
+    // Column-major rotation, matching GLSL mat3 and Eigen's default storage.
+    std::array<float, 9> rotation{};
+    std::array<float, 4> intrinsics{}, distortion{};
+    float fov{}, field_limit{};
+};
+
+class Warp {
+public:
+    virtual ~Warp() = default;
+    static std::unique_ptr<Warp> gles();
+    static std::unique_ptr<Warp> opencl();
+    virtual void render(int input_fd, int output_fd, int stride, int crop, const WarpMap& map) = 0;
+};
+
+using Q = Eigen::Quaterniond;
+using V = Eigen::Vector3d;
+
+struct Projection {
+    Eigen::Matrix3d rotation;
+    double fov;
+};
+
+constexpr double kLookaheadMs = 100;
+constexpr double kHistoryMs = 5000;
+
+// VQF consumes every IMU sample. The EDU profile also smooths at IMU rate.
+class Motion {
+public:
+    Motion(const Eigen::Matrix3d& mount, double hz)
+        : mount_(mount), camera_from_imu_(Q(mount).normalized()), filter_(period(hz)), sample_ms_(1000 / hz) {}
+
+    // EDU's camera_ns has already been corrected by the integer IMU offset.
+    // Use a temporary local origin if IMU arrives before the first exposure.
+    void push_camera_imu(int64_t camera_ns, const V& gyro, const V& accel) {
+        if (!origin_ns_) origin_ns_ = camera_ns;
+        // Use the exact matrix as in the EDU reference, without a quaternion round-trip.
+        integrate(static_cast<double>(camera_ns - *origin_ns_) / 1e6, gyro, accel, mount_);
+    }
+
+    double exposure_ms(int64_t ns) {
+        if (!have_exposure_) {
+            if (origin_ns_) {
+                const int64_t delta = *origin_ns_ - ns;
+                for (auto& pose : poses_)
+                    pose.time_ms = static_cast<double>(delta + std::llround(pose.time_ms * 1e6)) / 1e6;
+            }
+            origin_ns_ = ns;
+            have_exposure_ = true;
+        }
+        // Match frames.csv pts_us. Subtract integer stamps before conversion.
+        return static_cast<double>((ns - *origin_ns_) / 1000) / 1000.0;
+    }
+
+    void push(double ms, const V& gyro, const V& accel) {
+        integrate(ms, gyro, accel, camera_from_imu_);
+    }
+
+    bool ready(double ms) const {
+        return !poses_.empty() && ms >= poses_.front().time_ms + 60 && ms <= poses_.back().time_ms + 25;
+    }
+
+    // Never read past the cutoff, even if the camera supplied IMU in batches.
+    std::vector<eis::Pose> window(double ms, bool edu_online = false) const {
+        const double cutoff = edu_online ? ms : ms + kLookaheadMs;
+        const auto end = std::upper_bound(poses_.begin(), poses_.end(), cutoff,
+            [](double t, const eis::Pose& p) { return t < p.time_ms; });
+        if (end == poses_.begin() || !ready(ms) || (end - 1)->time_ms < cutoff - 2 * sample_ms_) return {};
+        if (edu_online) {
+            auto first = std::lower_bound(poses_.begin(), end, ms - kHistoryMs,
+                [](const eis::Pose& p, double t) { return p.time_ms < t; });
+            if (first != poses_.begin()) --first;
+            return {first, end};
+        }
+        std::vector<eis::Pose> out;
+        out.reserve(307);
+        for (int i = -300; i < 6; ++i) {
+            const double t = ms + i * (1000.0 / 60);
+            if (t >= poses_.front().time_ms && t < (end - 1)->time_ms)
+                out.push_back({t, eis::orientation_at(poses_, t)});
+        }
+        out.push_back(*(end - 1));
+        return out;
+    }
+
+private:
+    template <class Rotation>
+    void integrate(double ms, const V& gyro, const V& accel, const Rotation& rotation) {
+        if (!std::isfinite(ms) || !gyro.allFinite() || gyro.norm() > 35 || !accel.allFinite() ||
+            accel.squaredNorm() < 1e-8 || accel.norm() > 100) {
+            reset();
+            return;
+        }
+        if (!poses_.empty() && (ms <= poses_.back().time_ms || ms - poses_.back().time_ms > 40)) reset();
+
+        // SpacemiT EIS maps camera right/down/forward to the VQF axes.
+        const V w = rotation * gyro;
+        const V a = rotation * accel;
+        const double gyr[] = {w.x(), -w.y(), -w.z()};
+        const double acc[] = {a.x(), -a.y(), -a.z()};
+        filter_.update(gyr, acc);
+        double q[4];
+        filter_.getQuat6D(q);
+        poses_.push_back({ms, Q(q[0], q[1], -q[2], -q[3]).normalized()});
+        if (ms - poses_.front().time_ms > kHistoryMs + 500) {
+            const auto keep = std::lower_bound(poses_.begin(), poses_.end(), ms - kHistoryMs - 250,
+                [](const eis::Pose& p, double t) { return p.time_ms < t; });
+            poses_.erase(poses_.begin(), keep);
+        }
+    }
+
+    static double period(double hz) {
+        if (!(hz >= 100 && hz <= 4000)) throw std::invalid_argument("invalid camera IMU frequency");
+        return 1 / hz;
+    }
+
+    void reset() {
+        filter_.resetState();
+        poses_.clear();
+    }
+
+    std::optional<int64_t> origin_ns_;
+    bool have_exposure_{};
+    Eigen::Matrix3d mount_;
+    Q camera_from_imu_;
+    VQF filter_;
+    double sample_ms_;
+    std::vector<eis::Pose> poses_;
+};
+
+class Lens {
+public:
+    Lens(double fx, double fy, double cx, double cy, const std::vector<double>& distortion,
+        double field_limit = 1.48, double lookahead_ms = kLookaheadMs) {
+        if (!(fx > 0 && fy > 0 && cx > 0 && cy > 0) || distortion.size() != 4)
+            throw std::invalid_argument("invalid equidistant calibration");
+        config.input_width = config.output_width = 640;
+        config.input_height = config.output_height = 400;
+        config.delay_ms = lookahead_ms;
+        config.zoom = 1.3;
+        config.adaptive_zoom_window_ms = 4000;
+        config.zoom_step_percent = 3;
+        config.pose_response_ms = 45;
+        config.fx = fx;
+        config.fy = fy;
+        config.cx = cx;
+        config.cy = cy;
+        std::copy_n(distortion.begin(), 4, config.distortion.begin());
+        if (!(field_limit > 0 && field_limit < 1.571)) throw std::invalid_argument("invalid EIS field limit");
+        config.field_limit = field_limit;
+        config.max_smoothness_ms = kHistoryMs / 5;
+        config.alpha_0_1s_ms = 100;
+        config.direction_window_ms = 500;
+        zoom_.emplace(config);
+    }
+
+    // AdaptiveZoom keeps a reference to this instance's calibration.
+    Lens(const Lens&) = delete;
+    Lens& operator=(const Lens&) = delete;
+
+    Projection project(const std::vector<eis::Pose>& history, double ms, WarpMap& map) {
+        if (history.empty()) throw std::invalid_argument("missing camera poses");
+        // A slow EDU frame is still continuous if the IMU covers the interval.
+        const bool gap = ms - previous_ms_ > 100 && (!map.per_pixel || history.front().time_ms > previous_ms_);
+        if (ms <= previous_ms_ || gap) zoom_.emplace(config);
+        previous_ms_ = ms;
+        const auto smoothed = eis::smooth_gyroflow_default(config, history);
+        const Q target = eis::orientation_at(smoothed, ms);
+        // EDU1 has no calibrated readout time. Use one rotation for the whole image.
+        std::vector<Eigen::Matrix3d> rows;
+        if (!map.per_pixel) {
+            const Q raw = eis::orientation_at(history, ms);
+            rows.push_back((raw.conjugate() * target).toRotationMatrix());
+        } else {
+            rows = eis::rolling_shutter_matrices(config, history, ms, target);
+        }
+        const double fov = zoom_->update_with_pose(rows, ms, target, history);
+        if (!(fov > 0 && std::isfinite(fov))) throw std::runtime_error("invalid EIS field of view");
+        if (map.per_pixel) {
+            std::copy_n(rows.front().data(), 9, map.rotation.begin());
+            map.intrinsics = {static_cast<float>(config.fx), static_cast<float>(config.fy),
+                static_cast<float>(config.cx), static_cast<float>(config.cy)};
+            std::copy_n(config.distortion.begin(), 4, map.distortion.begin());
+            map.fov = static_cast<float>(fov);
+            map.field_limit = static_cast<float>(config.field_limit);
+            return {rows.front(), fov};
+        }
+        for (int y = 0; y <= 400; y += 16) {
+            for (int x = 0; x <= 640; x += 16) {
+                const auto p = eis::source_pixel(config, rows, fov, x, y);
+                if (!(p.x >= 0 && p.x <= 640 && p.y >= 0 && p.y <= 400)) {
+                    zoom_.emplace(config);
+                    throw std::runtime_error("insufficient EIS coverage");
+                }
+                map.grid[(y / 16) * 41 + x / 16] = {static_cast<float>(p.x), static_cast<float>(p.y)};
+            }
+        }
+        return {rows.front(), fov};
+    }
+
+    std::array<int, 4> box(const Projection& view, std::array<int, 4> rect) const {
+        double x0 = 640, y0 = 400, x1 = 0, y1 = 0;
+        for (int i = 0; i <= 8; ++i) {
+            const double t = i / 8.0;
+            for (const cv::Point2d edge : {cv::Point2d(t, 0), {t, 1}, {0, t}, {1, t}}) {
+                const cv::Point2d pixel(rect[0] + edge.x * rect[2], rect[1] + edge.y * rect[3]);
+                const auto ray = eis::lens_unproject(config, pixel);
+                if (!ray) continue;
+                const V v = view.rotation.transpose() * *ray;
+                if (v.z() <= 1e-6) continue;
+                const double x = std::clamp(320 + v.x() * config.fx / (view.fov * v.z()), 0., 640.);
+                const double y = std::clamp(200 + v.y() * config.fy / (view.fov * v.z()), 0., 400.);
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+        }
+        return {cvRound(x0), cvRound(y0), cvRound(std::max(0., x1-x0)), cvRound(std::max(0., y1-y0))};
+    }
+
+    eis::Config config{};
+
+private:
+    std::optional<eis::AdaptiveZoom> zoom_;
+    double previous_ms_{};
+};
+
+}  // namespace go2::preview
+#endif  // GO2_FOLLOW_EIS
+#endif  // FOLLOW_HPP
