@@ -478,9 +478,13 @@ Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2
 
 可选的电子防抖使用 [SpacemiT perception/eis](https://github.com/spacemit-robotics/perception/tree/e76fd414a26188f612679f22c387204bbdb4d0da/eis) 的姿态平滑和鱼眼投影代码。按 3.4 节单独构建 Go2 应用，在 `mm -j4` 后追加 `-DGO2_EIS_SOURCE=/绝对路径/perception/eis`，启动前设置 `export GO2_FOLLOW_EIS=true`。使用 systemd 时，在跟随配置的 `[Service]` 下添加 `Environment=GO2_FOLLOW_EIS=true`。该功能需要 OpenCL、640×400 左目鱼眼图像、相机原始 IMU 数据和联合标定参数 `T_cam_imu`、`timeshift_cam_imu`。
 
-在网页第 4 页点防抖按钮可切换原图和防抖画面。开启后，VQF 逐条融合相机的陀螺仪和加速度计数据，Gyroflow 按 60 Hz 采样姿态轨迹，使用最近 5 秒的历史和 100 毫秒的 IMU 前瞻。启动时先用已有历史，无需等满 5 秒。防抖预览会额外延迟约 100 毫秒，在 60 FPS 下约为 6 帧。显示“防抖待命”时输出原图。检测、跟踪、测距和避障始终使用实时原始数据。
+在网页第 4 页点防抖按钮可切换原图和防抖画面。检测、跟踪、测距和避障始终使用实时原始数据。显示“防抖待命”时输出原图。
 
-开启防抖后，预览按曝光时间从双目原图中选取 1920×1200 左目，按鱼眼标定和姿态映射直接采样到 640×400。原图缺失时使用同帧的 640×400 左目。动态裁剪按画面边缘覆盖范围调整视野，最大放大倍率为 1.3 倍，放宽视野的时间常数为 4 秒，姿态响应时间常数为 45 毫秒。人物框使用对应帧的姿态和视野投影到预览。当前每帧使用一个姿态，未启用滚动快门逐行补偿。
+**默认配置（OpenCL）** 使用相机的联合标定。VQF 逐条融合 IMU 数据，Gyroflow 按 60 Hz 采样姿态，使用最近 5 秒历史和 100 毫秒前瞻。预览从同一曝光的 1920×1200 左目采样到 640×400，原图缺失时使用同帧的 640×400 左目。
+
+**EDU1 配置（OpenGL ES 3）** 适用于与 [EDU1 参数](../config/eis_edu1.yaml) 匹配的 640×400、60 FPS 左目和 600 Hz IMU。构建前额外安装 pkg-config、EGL、GLES、GBM 和 libdrm 开发包。运行时需能访问 `/dev/dri/renderD128`，驱动需支持 EGL 导入 DMA-BUF。保留 `GO2_FOLLOW_EIS=true`，再设置 `export GO2_FOLLOW_EIS_PROFILE=edu1`。使用 systemd 时，在同一服务配置中加上 `Environment=GO2_FOLLOW_EIS_PROFILE=edu1`。也可将 `edu1` 换成同格式防抖配置的绝对路径。该配置只传给防抖节点，双目测深继续读取原标定文件。
+
+EDU1 以首帧曝光为时间原点，按 600 Hz 平滑姿态，无需等待后续帧。GPU 对 640×400 左目逐像素计算鱼眼映射，使用 Lanczos4 采样。启动日志中的 `EDU online EIS` 表示渲染器已初始化。若初始化失败，预览输出原图。取消设置 `GO2_FOLLOW_EIS_PROFILE` 可恢复默认配置。两种配置的最大放大倍率均为 1.3 倍，视野恢复时间常数为 4 秒，人物框按对应帧的姿态和视野投影。
 
 1. 站立后在网页第 4 页点“打开跟随画面”。此时进入平地行走模式，仍可用摇杆。相机等待 LAS2 深度模型初始化完成后启动。画面出现后，确认人物框和距离。手动预览时绕障不接管摇杆。
 

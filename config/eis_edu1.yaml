@@ -1,0 +1,14 @@
+# EDU1 preview only. Left eye at 640x400, from perception/eis edu_online.json (b3a0b2f).
+# Raw IMU stamps are converted to camera time once, before fusion and recording.
+go2_follow_eis:
+  ros__parameters:
+    edu_online: true
+    intrinsics: [200.37703772333336, 200.38314591, 329.62232645666666, 198.59257398333333]
+    distortion: [0.2449417898, 0.4631609820, -0.4376533456, 0.1601462530]
+    camera_from_imu: [
+      0.9999908019021088, -0.004186664955558387, 0.0009316371225110902,
+      0.004186616422762236, 0.9999912346229844, 0.00005403821493553359,
+      -0.0009318551962612007, -0.00005013731060958285, 0.9999995645659772]
+    imu_shift_ms: 5.55167342946289
+    imu_hz: 600.0
+    field_limit: 1.17

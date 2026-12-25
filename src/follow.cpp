@@ -1,11 +1,22 @@
 // Copyright (C) 2026 SpacemiT (Hangzhou) Technology Co. Ltd.
 // SPDX-License-Identifier: Apache-2.0
+
+// The hardware and replay followers share one entry point. Only the separate
+// preview executable links the optional EIS library and GPU backends.
+#ifndef GO2_FOLLOW_EIS
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <filesystem>  // NOLINT(build/c++17)
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +45,6 @@
 
 #include "unitree_go2/msg/follow_velocity.hpp"
 #include <nlohmann/json.hpp>
-#include <deque>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -47,10 +57,243 @@
 #include <tf2/LinearMath/Vector3.h>
 
 #include "backends/onnx/onnx_infer.h"
-#include "follow_association.hpp"
-#include "follow_detour.hpp"
-#include "follow_prediction.hpp"
-#include "follow_uwb.hpp"
+#include "follow.hpp"
+
+namespace go2::follow {
+
+// Integrate body yaw between exposures, never through stale or missing IMU data.
+// The caller serializes the sensor callback and the short history lookup.
+class YawHistory {
+public:
+    void push(int64_t ns, double rate) {
+        if (ns <= 0 || !std::isfinite(rate) || std::abs(rate) > 12.0) return;
+        if (!samples_.empty() && ns <= samples_.back().ns) return;
+        samples_.push_back({ns, rate});
+        while (samples_.size() > 256 || ns - samples_.front().ns > 600000000) {
+            samples_.pop_front();
+        }
+    }
+
+    std::optional<double> between(int64_t start, int64_t end) const {
+        if (start >= end || samples_.empty() || start < samples_.front().ns || end > samples_.back().ns)
+            return std::nullopt;
+        double yaw = 0.0;
+        for (size_t i = 1; i < samples_.size(); ++i) {
+            const auto& a = samples_[i - 1];
+            const auto& b = samples_[i];
+            if (b.ns <= start) continue;
+            if (b.ns - a.ns > 30000000) return std::nullopt;
+            const auto lo = std::max(a.ns, start), hi = std::min(b.ns, end);
+            const double mid = 0.5 * ((lo - a.ns) + (hi - a.ns)) / (b.ns - a.ns);
+            yaw += (a.rate + mid * (b.rate - a.rate)) * (hi - lo) * 1e-9;
+            if (b.ns >= end) return yaw;
+        }
+        return std::nullopt;
+    }
+
+private:
+    struct Sample { int64_t ns; double rate; };
+    std::deque<Sample> samples_;
+};
+
+// Independent constant-velocity Kalman filters for the two box-center angles.
+// Prediction is read-only: misses cannot move the last accepted observation.
+class BoxMotion {
+    struct Axis {
+        double angle{}, speed{};
+        double p00{0.0016}, p01{}, p11{2.25};
+
+        void update(double observation, double dt, double rotation) {
+            constexpr double accel_var = 100.0, noise = 0.0016;
+            const double t2 = dt * dt;
+            const double a = p00 + 2 * dt * p01 + t2 * p11 + 0.25 * t2 * t2 * accel_var;
+            const double b = p01 + dt * p11 + 0.5 * t2 * dt * accel_var;
+            const double c = p11 + t2 * accel_var;
+            const double prior = angle + speed * dt + rotation;
+            const double residual = observation - prior;
+            angle = prior + a / (a + noise) * residual;
+            speed = std::clamp(speed + b / (a + noise) * residual, -4.0, 4.0);
+            p00 = a * noise / (a + noise);
+            p01 = b * noise / (a + noise);
+            p11 = c - b * b / (a + noise);
+        }
+    };
+
+public:
+    struct Search {
+        double dx{}, dy{};
+        double factor{4.0};
+    };
+
+    void reset(double right, double down) {
+        horizontal_ = Axis{right};
+        vertical_ = Axis{down};
+        compensated_.reset();
+    }
+
+    void observe(double right, double down, double dt, std::optional<double> yaw) {
+        // Do not reuse image-relative velocity as world-relative velocity.
+        if (compensated_ && *compensated_ != yaw.has_value())
+            horizontal_ = Axis{right};
+        else
+            horizontal_.update(right, dt, yaw.value_or(0.0));
+        compensated_ = yaw.has_value();
+        vertical_.update(down, dt, 0);
+    }
+
+    // Only lead a measured target that is moving farther off center.
+    // Horizontal speed is right-positive, whereas steering is left-positive.
+    double steering_lead(double bearing) const {
+        if (!compensated_.value_or(false) || std::abs(bearing) < 0.10 ||
+            bearing * horizontal_.speed >= 0.0) return 0.0;
+        return std::clamp(-horizontal_.speed * 0.08, -0.12, 0.12);
+    }
+
+    Search predict(double right, double down, double fx, double fy, double width, double height,
+        double dt, std::optional<double> yaw) const {
+        if (dt <= 0 || dt >= 0.30) return {};
+        const double horizon = std::min(dt, 0.22);
+        const bool compatible = !compensated_ || *compensated_ == yaw.has_value();
+        // Positive body yaw turns the lens left, shifting a stationary target right.
+        const double x = (compatible ? horizontal_.speed * horizon : 0.0) + yaw.value_or(0.0);
+        const double y = vertical_.speed * horizon;
+        const auto project = [](double angle, double change, double focal, double limit) {
+            const double next = std::clamp(angle + change, -1.35, 1.35);
+            return std::clamp(focal * (std::tan(next) - std::tan(angle)), -limit, limit);
+        };
+        const double dx = project(right, x, fx, std::min(1.5 * width, 96.0));
+        const double dy = project(down, y, fy, std::min(0.5 * height, 48.0));
+        const double motion = std::hypot(dx / width, dy / height);
+        const double gap = std::clamp((dt - 0.115) / 0.10, 0.0, 1.0);
+        return {dx, dy, 4.0 + std::min(1.5, motion + gap)};
+    }
+
+private:
+    Axis horizontal_, vertical_;
+    std::optional<bool> compensated_;
+};
+
+// J10 is downstream port 2 on the USB20_HOST hub. ttyACM numbering varies across boots.
+inline std::string uwb_device() {
+    if (access("/dev/go2/uwb", F_OK) == 0) return "/dev/go2/uwb";
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it("/sys/class/tty", ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (name.find("ttyACM") != 0 && name.find("ttyCH343USB") != 0 && name.find("ttyUSB") != 0) continue;
+        std::error_code error;
+        auto path = fs::canonical(it->path(), error);
+        if (error || path.string().find("/c0a00000.usb2/") == std::string::npos) continue;
+        for (; path.has_relative_path(); path = path.parent_path()) {
+            std::string vendor, port;
+            if (std::ifstream(path / "devpath") >> port && port == "1.2" &&
+                std::ifstream(path / "idVendor") >> vendor && vendor == "1a86") return "/dev/" + name;
+        }
+    }
+    return {};
+}
+
+// 0x2001 positioning frames only. Consume the newest complete range in centimetres.
+// No angular field is decoded. A partial packet can span consecutive reads.
+class UwbRange {
+public:
+    using Time = std::chrono::nanoseconds;
+    UwbRange() = default;
+    UwbRange(const UwbRange&) = delete;
+    UwbRange& operator=(const UwbRange&) = delete;
+    ~UwbRange() { stop(); }
+
+    bool start(const std::string& device) {
+        stop();
+        const int fd = open(device.c_str(), O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        if (tcgetattr(fd, &saved_) != 0) {
+            close(fd);
+            return false;
+        }
+        fd_ = fd;
+        auto raw = saved_;
+        cfmakeraw(&raw);
+        raw.c_cflag = (raw.c_cflag & ~CRTSCTS) | CLOCAL | CREAD;
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        cfsetspeed(&raw, B115200);
+        if (tcsetattr(fd_, TCSAFLUSH, &raw) == 0) return true;
+        stop();
+        return false;
+    }
+
+    void stop() {
+        if (fd_ >= 0) {
+            tcsetattr(fd_, TCSANOW, &saved_);
+            close(fd_);
+            fd_ = -1;
+        }
+        bytes_.clear();
+        meters_.reset();
+        polled_.reset();
+        received_ = {};
+    }
+
+    std::optional<double> read_latest(Time now) {
+        if (fd_ < 0) return {};
+        if (polled_ && (now < *polled_ || now - *polled_ > kVisionTimeout)) {
+            // Never timestamp queued bytes as new after a stalled camera.
+            tcflush(fd_, TCIFLUSH);
+            bytes_.clear();
+            meters_.reset();
+        }
+        polled_ = now;
+        std::array<uint8_t, 1024> chunk;
+        for (;;) {
+            const auto size = read(fd_, chunk.data(), chunk.size());
+            if (size < 0 && (errno == EAGAIN || errno == EINTR)) break;
+            if (size <= 0) {
+                stop();
+                return {};
+            }
+            bytes_.insert(bytes_.end(), chunk.begin(), chunk.begin() + size);
+            parse(now);
+        }
+        return now - received_ < kVisionTimeout ? meters_ : std::nullopt;
+    }
+
+    Time received() const { return received_; }
+
+private:
+    void parse(Time now) {
+        constexpr std::array<uint8_t, 6> header{0xff, 0xff, 0xff, 0xff, 0, 37};
+        constexpr size_t length = 37;
+        auto p = bytes_.begin();
+        while (bytes_.end() - p >= static_cast<ptrdiff_t>(length)) {
+            if (!std::equal(header.begin(), header.end(), p) || p[8] != 0x20 || p[9] != 1) {
+                ++p;
+                continue;
+            }
+            uint8_t checksum = 0;
+            for (size_t i = 0; i < length; ++i) checksum ^= p[i];
+            if (checksum != 0) {
+                ++p;
+                continue;
+            }
+            const uint32_t cm = (uint32_t(p[20]) << 24) | (uint32_t(p[21]) << 16) | (uint32_t(p[22]) << 8) | p[23];
+            meters_.reset();
+            if (cm > 0 && cm < 65535) meters_ = cm * 0.01;
+            received_ = now;
+            p += length;
+        }
+        bytes_.erase(bytes_.begin(), p);
+    }
+
+    int fd_{-1};
+    termios saved_{};
+    std::vector<uint8_t> bytes_;
+    std::optional<Time> polled_;
+    std::optional<double> meters_;
+    Time received_{};
+};
+
+}  // namespace go2::follow
 
 namespace {
 
@@ -1020,3 +1263,774 @@ int main(int argc, char** argv) {
     if (rclcpp::ok()) rclcpp::shutdown();
     return result;
 }
+
+#else  // GO2_FOLLOW_EIS
+
+#include <sys/stat.h>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#include <mpp_msgs/msg/mpp_video_frame_desc.hpp>
+#include <nlohmann/json.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
+#include "follow.hpp"
+
+#define CL_HPP_ENABLE_EXCEPTIONS
+#define CL_HPP_TARGET_OPENCL_VERSION 200
+#define CL_HPP_MINIMUM_OPENCL_VERSION 120
+#include <CL/opencl.hpp>
+#ifdef GO2_EIS_GLES
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#include <gbm.h>
+#include <unistd.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#endif
+
+#include <sys_api.h>
+#include <vb_api.h>
+
+namespace go2::preview {
+
+// OpenCL grid rendering for the default camera profile.
+namespace {
+// Sample the original eye directly from the packed stereo NV12 frame. The
+// mesh and all detection coordinates stay in the calibrated 640x400 space.
+constexpr char kSource[] = R"CLC(
+__kernel void warp(__global const uchar* src, __global uchar* dst, __global const float2* grid,
+                    int stride, int crop) {
+    int x = get_global_id(0), y = get_global_id(1);
+    int k = (y / 16) * 41 + x / 16;
+    float2 t = (float2)(x % 16, y % 16) / 16.0f;
+    float2 p = mix(mix(grid[k], grid[k+1], t.x), mix(grid[k+41], grid[k+42], t.x), t.y);
+    int height = 400;
+    int offset = 0;
+    float luma;
+    if (crop >= 0) {
+        height = 1200;
+        offset = crop;
+        p = clamp(p * 3.0f, (float2)(1), (float2)(1917.99f, 1197.99f));
+        // Separable three-tap filtering around the nearest source pixel
+        // suppresses aliasing when shrinking the original 1920x1200 eye.
+        float2 center = floor(p + 0.5f);
+        float2 d = (p - center) * 0.5f;
+        float3 wx = (float3)(0.25f-d.x, 0.5f, 0.25f+d.x);
+        float3 wy = (float3)(0.25f-d.y, 0.5f, 0.25f+d.y);
+        int i = ((int)center.y - 1) * stride + (int)center.x - 1 + offset;
+        float3 a = convert_float3(vload3(0, src+i));
+        float3 b = convert_float3(vload3(0, src+i+stride));
+        float3 c = convert_float3(vload3(0, src+i+2*stride));
+        luma = dot(wx, a*wy.x + b*wy.y + c*wy.z);
+    } else {
+        p = clamp(p, (float2)(0), (float2)(637.99f, 397.99f));
+        int i = (int)p.y * stride + (int)p.x;
+        float2 w = p - floor(p);
+        float2 row = mix(convert_float2(vload2(0, src+i)), convert_float2(vload2(0, src+i+stride)), w.y);
+        luma = mix(row.x, row.y, w.x);
+    }
+    dst[y*640+x] = convert_uchar_sat_rte(luma);
+    if ((x | y) & 1) return;
+    p *= 0.5f;
+    int i = (height + (int)p.y) * stride + offset + 2*(int)p.x;
+    float2 w = p - floor(p);
+    float4 uv = mix(convert_float4(vload4(0, src+i)), convert_float4(vload4(0, src+i+stride)), w.y);
+    vstore2(convert_uchar2_sat_rte(mix(uv.xy, uv.zw, w.x)), 0, dst+(400+y/2)*640+x);
+}
+)CLC";
+
+void check(cl_int rc) {
+    if (rc != CL_SUCCESS) throw std::runtime_error("OpenCL DMA-BUF error " + std::to_string(rc));
+}
+}  // namespace
+
+struct OpenClWarp final : Warp {
+    cl::Context context{CL_DEVICE_TYPE_GPU};
+    cl::CommandQueue queue{context};
+    cl::Program program{context, kSource};
+    cl::Kernel kernel;
+    cl::Buffer coordinates{context, CL_MEM_READ_ONLY, sizeof(WarpGrid)};
+    clImportMemoryARM_fn import_dmabuf{};
+    clEnqueueAcquireExternalMemObjectsKHR_fn acquire{};
+    clEnqueueReleaseExternalMemObjectsKHR_fn release{};
+    std::map<std::tuple<dev_t, ino_t, off_t>, cl::Buffer> buffers;
+
+    OpenClWarp() {
+        const auto platform = queue.getInfo<CL_QUEUE_DEVICE>().getInfo<CL_DEVICE_PLATFORM>();
+        auto symbol = [&](const char* name) { return clGetExtensionFunctionAddressForPlatform(platform(), name); };
+        import_dmabuf = reinterpret_cast<clImportMemoryARM_fn>(symbol("clImportMemoryARM"));
+        acquire = reinterpret_cast<clEnqueueAcquireExternalMemObjectsKHR_fn>(
+            symbol("clEnqueueAcquireExternalMemObjectsKHR"));
+        release = reinterpret_cast<clEnqueueReleaseExternalMemObjectsKHR_fn>(
+            symbol("clEnqueueReleaseExternalMemObjectsKHR"));
+        if (!import_dmabuf || !acquire || !release) throw std::runtime_error("GPU lacks DMA-BUF support");
+        try {
+            program.build();
+        } catch (const cl::Error&) {
+            throw std::runtime_error(program.getBuildInfo<CL_PROGRAM_BUILD_LOG>(queue.getInfo<CL_QUEUE_DEVICE>()));
+        }
+        kernel = cl::Kernel(program, "warp");
+    }
+
+    cl::Buffer buffer(int fd, int bytes) {
+        struct stat info{};
+        if (fstat(fd, &info) || info.st_size < bytes) throw std::runtime_error("short NV12 DMA-BUF");
+        const auto key = std::make_tuple(info.st_dev, info.st_ino, info.st_size);
+        auto it = buffers.find(key);
+        if (it != buffers.end()) return it->second;
+        if (buffers.size() >= 24) buffers.clear();
+        const cl_import_properties_arm props[] = {CL_IMPORT_TYPE_ARM, CL_IMPORT_TYPE_DMA_BUF_ARM, 0};
+        cl_int rc{};
+        cl::Buffer memory(import_dmabuf(context(), CL_MEM_READ_WRITE, props, &fd, info.st_size, &rc));
+        check(rc);
+        buffers.emplace(key, memory);
+        return memory;
+    }
+
+    void render(int input_fd, int output_fd, int stride, int crop, const WarpMap& map) override;
+};
+
+std::unique_ptr<Warp> Warp::opencl() {
+    return std::make_unique<OpenClWarp>();
+}
+
+void OpenClWarp::render(int input_fd, int output_fd, int stride, int crop, const WarpMap& map) {
+    auto source = buffer(input_fd, stride * (crop < 0 ? 600 : 1800));
+    auto target = buffer(output_fd, 640 * 600);
+    cl_mem objects[] = {source(), target()};
+    kernel.setArg(0, source);
+    kernel.setArg(1, target);
+    kernel.setArg(2, coordinates);
+    kernel.setArg(3, stride);
+    kernel.setArg(4, crop);
+    queue.enqueueWriteBuffer(coordinates, CL_TRUE, 0, sizeof(map.grid), map.grid.data());
+    check(acquire(queue(), 2, objects, 0, nullptr, nullptr));
+    const size_t size[] = {640, 400};
+    const cl_int run = clEnqueueNDRangeKernel(queue(), kernel(), 2, nullptr, size, nullptr, 0, nullptr, nullptr);
+    const cl_int released = release(queue(), 2, objects, 0, nullptr, nullptr);
+    queue.finish();
+    check(run);
+    check(released);
+}
+
+#ifdef GO2_EIS_GLES
+// EDU1 per-pixel mapping and Lanczos4 sampling.
+namespace {
+constexpr char kVertex[] = R"GLSL(#version 300 es
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(2.0 * p - 1.0, 0.0, 1.0);
+}
+)GLSL";
+
+constexpr char kFragment[] = R"GLSL(#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D imagePlane;
+uniform mat3 rotation;
+uniform vec4 lens;
+uniform vec4 distortion;
+uniform float fov;
+uniform float fieldLimit;
+uniform int scale;
+uniform vec4 weights[64];
+layout(location = 0) out vec4 color;
+
+vec2 sampleAt(ivec2 pixel, ivec2 size, vec2 border) {
+    if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, size))) return border;
+    return texelFetch(imagePlane, pixel, 0).rg;
+}
+
+void main() {
+    // NV12 row zero is row zero in both imported images. The reference
+    // uses integer output coordinates and the even luma ray for each UV pair.
+    vec2 pixel = floor(gl_FragCoord.xy) * float(scale);
+    vec3 ray = rotation * vec3((pixel - vec2(320, 200)) * fov / lens.xy, 1.0);
+    float radius = length(ray.xy);
+    float theta = atan(radius, ray.z);
+    vec2 border = vec2(scale == 1 ? 0.0 : 128.0 / 255.0);
+    if (theta > fieldLimit) {
+        color = vec4(border, 0.0, 1.0);
+        return;
+    }
+    float t = theta * theta;
+    vec4 k = distortion;
+    float td = theta * (1.0 + t * (k.x + t * (k.y + t * (k.z + t * k.w))));
+    vec2 p = (lens.zw + lens.xy * ray.xy * (td / max(radius, 1e-12))) / float(scale);
+
+    // Eight taps in each direction, with the same 32 phases as the CPU sampler.
+    ivec2 phase = ivec2(round((p - 3.0) * 32.0));
+    ivec2 start = phase >> 5;
+    ivec2 index = (phase & 31) * 2;
+    vec4 wx0 = weights[index.x], wx1 = weights[index.x + 1];
+    vec4 wy0 = weights[index.y], wy1 = weights[index.y + 1];
+    ivec2 size = textureSize(imagePlane, 0);
+    vec2 total = vec2(0.0);
+    // Use constant texture offsets for complete windows and pad only edge taps.
+    if (all(greaterThanEqual(start, ivec2(0))) && all(lessThanEqual(start + 8, size))) {
+        for (int j = 0; j < 8; ++j) {
+            ivec2 q = start + ivec2(0, j);
+            vec2 row =
+                texelFetchOffset(imagePlane, q, 0, ivec2(0, 0)).rg * wx0.x +
+                texelFetchOffset(imagePlane, q, 0, ivec2(1, 0)).rg * wx0.y +
+                texelFetchOffset(imagePlane, q, 0, ivec2(2, 0)).rg * wx0.z +
+                texelFetchOffset(imagePlane, q, 0, ivec2(3, 0)).rg * wx0.w +
+                texelFetchOffset(imagePlane, q, 0, ivec2(4, 0)).rg * wx1.x +
+                texelFetchOffset(imagePlane, q, 0, ivec2(5, 0)).rg * wx1.y +
+                texelFetchOffset(imagePlane, q, 0, ivec2(6, 0)).rg * wx1.z +
+                texelFetchOffset(imagePlane, q, 0, ivec2(7, 0)).rg * wx1.w;
+            total += row * weights[index.y + j / 4][j % 4];
+        }
+    } else {
+        for (int j = 0; j < 8; ++j) {
+            ivec2 q = start + ivec2(0, j);
+            vec2 row = vec2(0.0);
+            for (int i = 0; i < 4; ++i) {
+                row += sampleAt(q + ivec2(i, 0), size, border) * wx0[i];
+                row += sampleAt(q + ivec2(i + 4, 0), size, border) * wx1[i];
+            }
+            total += row * (j < 4 ? wy0[j] : wy1[j - 4]);
+        }
+    }
+    color = vec4(floor(clamp(total, 0.0, 1.0) * 255.0) / 255.0, 0.0, 1.0);
+}
+)GLSL";
+
+// The online reference quantizes the fractional pixel to 32 phases.
+std::array<float, 32 * 8> lanczos_weights() {
+    std::array<float, 32 * 8> weights{};
+    weights[3] = 1;
+    for (int phase = 1; phase < 32; ++phase) {
+        float sum = 0;
+        for (int i = 0; i < 8; ++i) {
+            const double a = M_PI * (i - 3 - phase / 32.0);
+            const float weight = 4 * std::sin(a) * std::sin(a / 4) / (a * a);
+            weights[phase * 8 + i] = weight;
+            sum += weight;
+        }
+        for (int i = 0; i < 8; ++i) weights[phase * 8 + i] /= sum;
+    }
+    return weights;
+}
+
+void check_gl(const char* operation) {
+    const auto error = glGetError();
+    if (error != GL_NO_ERROR) throw std::runtime_error(std::string(operation) + ": GL " + std::to_string(error));
+}
+
+void require_egl(bool ok, const char* operation) {
+    if (!ok) throw std::runtime_error(std::string(operation) + ": EGL " + std::to_string(eglGetError()));
+}
+
+// The ROS executor may run consecutive callbacks on different threads.
+class Current {
+public:
+    Current(EGLDisplay display, EGLContext context) : display_(display) {
+        require_egl(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context), "bind EIS context");
+    }
+    ~Current() {
+        // Complete any submitted plane before returning DMA buffers, even on error.
+        glFinish();
+        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+
+private:
+    EGLDisplay display_;
+};
+
+void attach(GLuint program, GLenum type, const char* source) {
+    const GLuint shader = glCreateShader(type);
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+    GLint ok{};
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024]{};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        glDeleteShader(shader);
+        throw std::runtime_error(std::string("EIS shader: ") + log);
+    }
+    glAttachShader(program, shader);
+    glDeleteShader(shader);
+}
+
+class GlesWarp final : public Warp {
+public:
+    ~GlesWarp() override {
+        if (context_) eglDestroyContext(display_, context_);
+        if (display_) eglTerminate(display_);
+        if (gbm_) gbm_device_destroy(gbm_);
+        if (fd_ >= 0) close(fd_);
+    }
+
+    void init() {
+        fd_ = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+        if (fd_ < 0 || !(gbm_ = gbm_create_device(fd_))) throw std::runtime_error("cannot open EIS render device");
+        display_ = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm_, nullptr);
+        require_egl(display_ && eglInitialize(display_, nullptr, nullptr), "initialize EGL");
+        require_egl(eglBindAPI(EGL_OPENGL_ES_API), "bind GLES");
+        const EGLint config_attrs[] = {EGL_SURFACE_TYPE, 0, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+        EGLConfig config{};
+        EGLint count{};
+        require_egl(eglChooseConfig(display_, config_attrs, &config, 1, &count) && count, "choose GLES config");
+        const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+        context_ = eglCreateContext(display_, config, EGL_NO_CONTEXT, attrs);
+        require_egl(context_ != EGL_NO_CONTEXT, "create GLES context");
+        Current active(display_, context_);
+        bind_image_ = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+        if (!bind_image_) throw std::runtime_error("missing GL_OES_EGL_image");
+        program_ = glCreateProgram();
+        attach(program_, GL_VERTEX_SHADER, kVertex);
+        attach(program_, GL_FRAGMENT_SHADER, kFragment);
+        glLinkProgram(program_);
+        GLint ok{};
+        glGetProgramiv(program_, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[1024]{};
+            glGetProgramInfoLog(program_, sizeof(log), nullptr, log);
+            throw std::runtime_error(std::string("link EIS shader: ") + log);
+        }
+        glUseProgram(program_);
+        glDisable(GL_DITHER);
+        glUniform1i(location("imagePlane"), 0);
+        const auto weights = lanczos_weights();
+        glUniform4fv(location("weights[0]"), 64, weights.data());
+        glGenFramebuffers(1, &framebuffer_);
+        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer_);
+        glGenTextures(2, textures_);
+        check_gl("initialize EIS shader");
+    }
+
+    void render(int input_fd, int output_fd, int stride, int crop, const WarpMap& map) override {
+        if (!map.per_pixel || crop >= 0 || stride < 640 || stride > 4096)
+            throw std::invalid_argument("unexpected EDU frame layout");
+        check_buffer(input_fd, stride * 600);
+        check_buffer(output_fd, 640 * 600);
+        Current active(display_, context_);
+        glUniformMatrix3fv(location("rotation"), 1, GL_FALSE, map.rotation.data());
+        glUniform4fv(location("lens"), 1, map.intrinsics.data());
+        glUniform4fv(location("distortion"), 1, map.distortion.data());
+        glUniform1f(location("fov"), map.fov);
+        glUniform1f(location("fieldLimit"), map.field_limit);
+        for (int scale : {1, 2}) {
+            plane(textures_[1], output_fd, 640, scale);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures_[1], 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                throw std::runtime_error("incomplete NV12 render target");
+            plane(textures_[0], input_fd, stride, scale);
+            glViewport(0, 0, 640 / scale, 400 / scale);
+            glUniform1i(location("scale"), scale);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            check_gl("render EIS plane");
+        }
+    }
+
+private:
+    static void check_buffer(int fd, int bytes) {
+        struct stat info{};
+        if (fstat(fd, &info) || info.st_size < bytes) throw std::runtime_error("short NV12 DMA-BUF");
+    }
+
+    GLint location(const char* name) const {
+        const GLint id = glGetUniformLocation(program_, name);
+        if (id < 0) throw std::runtime_error(std::string("missing EIS uniform ") + name);
+        return id;
+    }
+
+    void plane(GLuint texture, int fd, int stride, int scale) {
+        const EGLAttrib attrs[] = {
+            EGL_WIDTH, 640 / scale, EGL_HEIGHT, 400 / scale,
+            EGL_LINUX_DRM_FOURCC_EXT, scale == 1 ? DRM_FORMAT_R8 : DRM_FORMAT_GR88,
+            EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_PITCH_EXT, stride,
+            EGL_DMA_BUF_PLANE0_OFFSET_EXT, scale == 1 ? 0 : 400 * stride, EGL_NONE};
+        EGLImage image = eglCreateImage(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attrs);
+        require_egl(image != EGL_NO_IMAGE, "import NV12 DMA plane");
+        glBindTexture(GL_TEXTURE_2D, texture);
+        bind_image_(GL_TEXTURE_2D, image);
+        eglDestroyImage(display_, image);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        check_gl("bind NV12 DMA plane");
+    }
+
+    int fd_{-1};
+    gbm_device* gbm_{};
+    EGLDisplay display_{EGL_NO_DISPLAY};
+    EGLContext context_{EGL_NO_CONTEXT};
+    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind_image_{};
+    GLuint program_{}, framebuffer_{}, textures_[2]{};
+};
+}  // namespace
+
+std::unique_ptr<Warp> Warp::gles() {
+    auto gpu = std::make_unique<GlesWarp>();
+    gpu->init();
+    return gpu;
+}
+#else
+std::unique_ptr<Warp> Warp::gles() {
+    throw std::runtime_error("EDU1 requires a build with OpenGL ES support");
+}
+#endif  // GO2_EIS_GLES
+
+namespace {
+using Frame = mpp_msgs::msg::MppVideoFrameDesc;
+using Info = sensor_msgs::msg::CameraInfo;
+using Text = std_msgs::msg::String;
+using Flag = std_msgs::msg::Bool;
+using Imu = sensor_msgs::msg::Imu;
+using Clock = std::chrono::steady_clock;
+
+struct Buffer {
+    UL id{};
+    ~Buffer() {
+        if (id) VB_ReleaseBuffer(id);
+    }
+    int fd() const {
+        int result = -1;
+        if (!id || VB_GetDmaBufFd(id, &result) != 0 || result < 0) throw std::runtime_error("invalid video buffer");
+        return result;
+    }
+};
+
+class Preview final : public rclcpp::Node {
+public:
+    Preview() : Node("go2_follow_eis"), edu_online_(declare_parameter("edu_online", false)),
+        motion_(mount(), declare_parameter("imu_hz", 600.0)), map_(edu_online_) {
+        const auto qos = rclcpp::SensorDataQoS().keep_last(1);
+        output_ = create_publisher<Frame>("/go2/person_follow/preview_frame", qos);
+        status_ = create_publisher<Text>("/go2/person_follow/preview_status", 1);
+        enabled_ = create_subscription<Flag>("/go2/person_follow/eis", rclcpp::QoS(1).transient_local(),
+            [this](Flag::ConstSharedPtr m) { requested_ = m->data; });
+        if (edu_online_) {
+            const auto k = declare_parameter("intrinsics", std::vector<double>{});
+            const auto d = declare_parameter("distortion", std::vector<double>{});
+            if (k.size() != 4) throw std::invalid_argument("missing EDU left eye intrinsics");
+            lens_.emplace(k[0], k[1], k[2], k[3], d, declare_parameter("field_limit", 1.17), 0.0);
+        }
+        info_ = create_subscription<Info>("/camera/left/camera_info", qos, [this](Info::ConstSharedPtr m) {
+            if (lens_ || m->width != 640 || m->height != 400 || m->distortion_model != "equidistant") return;
+            try {
+                lens_.emplace(m->k[0], m->k[4], m->k[2], m->k[5], m->d);
+            } catch (const std::exception& error) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "%s", error.what());
+            }
+        });
+        shift_ms_ = declare_parameter("imu_shift_ms", 0.0);
+        shift_ns_ = std::llround(shift_ms_ * 1e6);
+        imu_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::SubscriptionOptions options;
+        options.callback_group = imu_group_;
+        imu_ = create_subscription<Imu>("/camera/imu/data_raw", rclcpp::SensorDataQoS().keep_last(256),
+            [this](Imu::ConstSharedPtr m) {
+                const auto& w = m->angular_velocity;
+                const auto& a = m->linear_acceleration;
+                const std::lock_guard lock(imu_lock_);
+                const auto ns = rclcpp::Time(m->header.stamp).nanoseconds();
+                if (edu_online_)
+                    motion_.push_camera_imu(ns - shift_ns_, {w.x, w.y, w.z}, {a.x, a.y, a.z});
+                else
+                    motion_.push(ns * 1e-6 - shift_ms_, {w.x, w.y, w.z}, {a.x, a.y, a.z});
+            }, options);
+        boxes_ = create_subscription<Text>("/go2/person_follow/status", 1,
+            [this](Text::ConstSharedPtr m) { overlay(m->data); });
+        crop_ = declare_parameter("left_crop_x", -1);
+        if (!edu_online_ && (crop_ == 160 || crop_ == 2080)) {
+            full_ = create_subscription<Frame>("/camera/full/frame_desc", rclcpp::SensorDataQoS().keep_last(4),
+                [this](Frame::ConstSharedPtr m) {
+                    originals_.push_back(m);
+                    if (originals_.size() > 10) originals_.pop_front();
+                });
+        }
+        frames_ = create_subscription<Frame>("/camera/left/frame_desc", qos,
+            [this](Frame::ConstSharedPtr m) { enqueue(m); });
+        try {
+            gpu_ = edu_online_ ? Warp::gles() : Warp::opencl();
+            VbPoolCfg cfg{};
+            cfg.u32BufCnt = 8;
+            cfg.u32BufSize = 640 * 600;
+            cfg.eModId = MPP_ID_V2D;
+            cfg.eRemapMode = VBUF_REMAP_MODE_NOCACHE;
+            pool_ = VB_CreatePool(&cfg);
+            if (!pool_) throw std::runtime_error("preview pool creation failed");
+            if (edu_online_)
+                RCLCPP_INFO(get_logger(), "EDU online EIS: 640x400 OpenGL ES, relative time, Lanczos4, zero lookahead");
+        } catch (const std::exception& error) {
+            gpu_.reset();
+            RCLCPP_WARN(get_logger(), "EIS unavailable, using raw frames: %s", error.what());
+        }
+    }
+
+    ~Preview() override {
+        gpu_.reset();
+        for (UL handle : exports_) {
+            VB_Unexport(handle);
+        }
+        if (pool_) VB_DestroyPool(pool_);
+    }
+
+private:
+    struct Transform {
+        int64_t stamp;
+        std::optional<Projection> projection;
+    };
+
+    Eigen::Matrix3d mount() {
+        auto p = declare_parameter("camera_from_imu", std::vector<double>{});
+        if (p.size() != 9) throw std::invalid_argument("invalid camera mount");
+        const Eigen::Matrix3d matrix = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(p.data());
+        if (edu_online_ && (!(matrix.transpose() * matrix).isApprox(Eigen::Matrix3d::Identity(), 1e-3) ||
+                !(matrix.determinant() > 0.99))) {
+            throw std::invalid_argument("invalid EDU camera rotation");
+        }
+        const Q q(matrix);
+        if (!(q.norm() > .99 && q.norm() < 1.01)) throw std::invalid_argument("invalid camera rotation");
+        return matrix;
+    }
+
+    void overlay(const std::string& text) {
+        auto data = nlohmann::json::parse(text, nullptr, false);
+        if (!data.is_object() || !data["boxes"].is_array() || !data["stamp_ns"].is_number_integer()) return;
+        const int64_t stamp = data.at("stamp_ns");
+        if (requested_ && (history_.empty() || stamp > history_.back().stamp)) {
+            pending_.emplace_back(stamp, std::move(data));
+            if (pending_.size() > 16) pending_.pop_front();
+            return;
+        }
+        publish_overlay(stamp, data);
+    }
+
+    void publish_overlay(int64_t stamp, nlohmann::json& data) {
+        const auto match = std::find_if(history_.rbegin(), history_.rend(),
+            [stamp](const Transform& t) { return t.stamp == stamp; });
+        const bool active = !history_.empty() && history_.back().projection.has_value();
+        data["eis_active"] = active;
+        data["eis_requested"] = requested_;
+        auto& boxes = data["boxes"];
+        if (match == history_.rend() || match->projection.has_value() != active) {
+            boxes.clear();
+        } else if (active) {
+            try {
+                for (auto& item : boxes) {
+                    for (auto key : {"box", "roi"}) {
+                        item[key] = lens_->box(*match->projection, item.at(key).get<std::array<int, 4>>());
+                    }
+                }
+                boxes.erase(std::remove_if(boxes.begin(), boxes.end(), [](const auto& b) {
+                    return b["box"][2] == 0 || b["box"][3] == 0;
+                }), boxes.end());
+            } catch (const nlohmann::json::exception&) {
+                boxes.clear();
+            }
+        }
+        Text result;
+        result.data = data.dump();
+        status_->publish(result);
+    }
+
+    static bool valid(const Frame& f, unsigned width, unsigned height) {
+        return f.version == 1 && f.width == width && f.height == height && f.plane_num == 2 &&
+            f.pixel_format == MPP_PIXEL_FORMAT_NV12 && f.plane_stride[0] >= width && f.plane_stride[0] <= 4096 &&
+            f.plane_stride[0] == f.plane_stride[1] && f.plane_size[0] == f.plane_stride[0] * height &&
+            f.plane_size[1] >= f.plane_stride[1] * (height / 2);
+    }
+
+    void render(Frame& f) {
+        if (!valid(f, 640, 400)) throw std::runtime_error("unexpected left NV12 layout");
+        // The full VDEC frame is shared with LAS2. Import only the matching
+        // exposure, then release it as soon as the GPU finishes reading it.
+        Buffer input;
+        int crop = -1;
+        int stride = f.plane_stride[0];
+        for (const auto& full : originals_) {
+            if (full->header.stamp == f.header.stamp && valid(*full, 4000, 1200) &&
+                full->token && VB_Import(full->token, &input.id) == 0 && input.id) {
+                crop = crop_;
+                stride = full->plane_stride[0];
+                break;
+            }
+        }
+        if (crop < 0 && (!f.token || VB_Import(f.token, &input.id) != 0 || !input.id))
+            throw std::runtime_error("expired camera buffer");
+        if (exports_.size() >= 5) {
+            VB_Unexport(exports_.front());
+            exports_.pop_front();
+        }
+        Buffer output{VB_GetBuffer(pool_, 0)};
+        gpu_->render(input.fd(), output.fd(), stride, crop, map_);
+
+        U64 token{};
+        if (VB_Export(output.id, &token) != 0) throw std::runtime_error("preview export failed");
+        exports_.push_back(output.id);
+        if (crop >= 0) ++full_frames_;
+        f.token = token;
+        f.pool_id = pool_;
+        f.buffer_id = output.id;
+        f.align = 1;
+        f.total_size = 640 * 600;
+        f.plane_stride = {640, 640};
+        f.plane_size = {640 * 400, 640 * 200};
+        f.plane_size_valid = f.plane_size;
+        f.plane_phy_addr = {};
+    }
+
+    // Keep descriptors only. The session reserves enough camera exports for
+    // the delayed left frames, while inference keeps consuming the live topics.
+    void enqueue(const Frame::ConstSharedPtr& next) {
+        if (edu_online_) {
+            preview(*next);
+            return;
+        }
+        const int64_t now = rclcpp::Time(next->header.stamp).nanoseconds();
+        bool buffer = requested_ && gpu_ && lens_;
+        if (buffer && frames_waiting_.empty()) {
+            // Raw camera tokens can expire during encoder startup. Start the
+            // delay line only when the oldest frame can actually be stabilized.
+            const std::lock_guard lock(imu_lock_);
+            buffer = motion_.ready(now * 1e-6);
+        }
+        if (!buffer) {
+            frames_waiting_.clear();
+            pending_.clear();
+            preview(*next);
+            return;
+        }
+        if (!frames_waiting_.empty() && now <= frames_waiting_.back().first) {
+            frames_waiting_.clear();
+            pending_.clear();
+            history_.clear();
+        }
+        frames_waiting_.emplace_back(now, next);
+        // Allow 1 ms timestamp jitter at the sixth frame. The IMU cutoff is
+        // checked independently, and a stalled sensor never blocks video.
+        const int64_t cutoff = now - static_cast<int64_t>((kLookaheadMs - 1) * 1e6);
+        while (frames_waiting_.size() > 8 ||
+                (frames_waiting_.size() > 1 && frames_waiting_[1].first <= cutoff))
+            frames_waiting_.pop_front();
+        if (frames_waiting_.front().first > cutoff) return;
+        preview(*frames_waiting_.front().second);
+        frames_waiting_.pop_front();
+    }
+
+    void preview(const Frame& input) {
+        const auto start = Clock::now();
+        const auto ns = rclcpp::Time(input.header.stamp).nanoseconds();
+        std::optional<Projection> projection;
+        double ms = 0;
+        if (edu_online_) {
+            const std::lock_guard lock(imu_lock_);
+            ms = motion_.exposure_ms(ns);
+        } else {
+            ms = ns * 1e-6;
+        }
+        Frame frame = input;
+        if (requested_ && lens_ && gpu_) {
+            try {
+                std::vector<eis::Pose> poses;
+                {
+                    const std::lock_guard lock(imu_lock_);
+                    poses = motion_.window(ms, edu_online_);
+                }
+                if (!poses.empty()) {
+                    history_ms_ = ms - poses.front().time_ms;
+                    ahead_ms_ = poses.back().time_ms - ms;
+                    const auto view = lens_->project(poses, ms, map_);
+                    render(frame);
+                    projection = view;
+                    fov_ = view.fov;
+                    ++warped_;
+                }
+            } catch (const std::exception& error) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 3000, "Raw preview: %s", error.what());
+            }
+        }
+        history_.push_back({ns, projection});
+        if (history_.size() > 24) history_.pop_front();
+        output_->publish(projection ? frame : input);
+        while (!pending_.empty() && pending_.front().first <= ns) {
+            publish_overlay(pending_.front().first, pending_.front().second);
+            pending_.pop_front();
+        }
+        elapsed_ += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (++frames_seen_ == 180) {
+            RCLCPP_INFO(get_logger(), "EIS %d/180, %.2f ms/frame, 1920x1200=%d, fov=%.4f, "
+                "VQF history_ms=%.1f ahead_ms=%.1f", warped_, elapsed_ / 180, full_frames_, fov_,
+                history_ms_, ahead_ms_);
+            frames_seen_ = warped_ = full_frames_ = 0;
+            elapsed_ = 0;
+        }
+    }
+
+    const bool edu_online_;
+    Motion motion_;
+    WarpMap map_;
+    int64_t shift_ns_{};
+    double shift_ms_{}, history_ms_{}, ahead_ms_{};
+    std::deque<std::pair<int64_t, Frame::ConstSharedPtr>> frames_waiting_;
+    std::deque<std::pair<int64_t, nlohmann::json>> pending_;
+    std::mutex imu_lock_;
+    rclcpp::CallbackGroup::SharedPtr imu_group_;
+    std::optional<Lens> lens_;
+    std::unique_ptr<Warp> gpu_;
+    std::deque<UL> exports_;
+    std::deque<Transform> history_;
+    UL pool_{};
+    int frames_seen_{}, warped_{}, full_frames_{}, crop_{};
+    double fov_{};
+    std::deque<Frame::ConstSharedPtr> originals_;
+    rclcpp::Subscription<Frame>::SharedPtr full_;
+    double elapsed_{};
+    bool requested_{true};
+    rclcpp::Subscription<Flag>::SharedPtr enabled_;
+    rclcpp::Subscription<Frame>::SharedPtr frames_;
+    rclcpp::Subscription<Info>::SharedPtr info_;
+    rclcpp::Subscription<Imu>::SharedPtr imu_;
+    rclcpp::Subscription<Text>::SharedPtr boxes_;
+    rclcpp::Publisher<Frame>::SharedPtr output_;
+    rclcpp::Publisher<Text>::SharedPtr status_;
+};
+}  // namespace
+}  // namespace go2::preview
+
+int main(int argc, char** argv) {
+    rclcpp::init(argc, argv);
+    if (SYS_Init() != 0) return 1;
+    if (VB_Init() != 0) {
+        SYS_Exit();
+        return 1;
+    }
+    int result = 0;
+    try {
+        auto node = std::make_shared<go2::preview::Preview>();
+        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        executor.add_node(node);
+        executor.spin();
+    } catch (const std::exception& error) {
+        RCLCPP_ERROR(rclcpp::get_logger("go2_follow_eis"), "%s", error.what());
+        result = 1;
+    }
+    VB_Exit();
+    SYS_Exit();
+    if (rclcpp::ok()) rclcpp::shutdown();
+    return result;
+}
+
+#endif  // GO2_FOLLOW_EIS
