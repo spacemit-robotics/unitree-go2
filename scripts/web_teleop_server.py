@@ -447,10 +447,17 @@ class Go2WebNode(Node):
         self._follow_error = ""
         self._follow_hint = ""
         self._follow_avoid = False
+        self.uwb_pub = None
+        self._uwb_requested = False
+        self._uwb_ready = False
+        self._uwb_active = False
         self.eis_pub = None
         self._eis_active = False
         self._eis_requested = True
         if follow:
+            self.uwb_pub = self.create_publisher(
+                Bool, "/go2/person_follow/uwb", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.uwb_pub.publish(Bool(data=False))
             if os.getenv("GO2_FOLLOW_EIS") == "true":
                 self.eis_pub = self.create_publisher(
                     Bool, "/go2/person_follow/eis", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -560,6 +567,8 @@ class Go2WebNode(Node):
             hint = "等待双目深度"
         elif not data.get("people"):
             hint = "等待人物进入画面"
+        elif data.get("locked") and data.get("uwb_active"):
+            hint = "已锁定目标 · UWB 测距"
         elif not data.get("people_with_depth"):
             hint = "未获得有效的人体深度"
         elif not data.get("locked"):
@@ -583,6 +592,8 @@ class Go2WebNode(Node):
                 if isinstance(stamp, int) and isinstance(boxes, list):
                     age = (time.time_ns() - stamp) / 1e9
                     if data.get("fresh") and -0.1 <= age < 0.25:
+                        self._uwb_ready = data.get("uwb_ready") is True
+                        self._uwb_active = data.get("uwb_active") is True
                         self._eis_active = data.get("eis_active") is True
                         self._follow_error = ""
                         self._follow_frame_at = time.monotonic() - max(age, 0)
@@ -748,6 +759,9 @@ class Go2WebNode(Node):
                 "last_message": self._last_result["message"],
                 "camera": camera,
                 "person_follow_error": self._follow_error,
+                "uwb_enabled": self._uwb_requested,
+                "uwb_ready": self._uwb_ready and time.monotonic() - self._follow_frame_at < 0.25,
+                "uwb_active": self._uwb_active and time.monotonic() - self._follow_frame_at < 0.25,
                 "eis_available": self.eis_pub is not None,
                 "eis_enabled": self._eis_requested,
                 "eis_active": self._eis_active and time.monotonic() - self._follow_frame_at < 0.25,
@@ -824,7 +838,7 @@ class Go2WebNode(Node):
                 robot, suffix = parts[3:]
                 allowed = {
                     "status", "command", "stop", "light/toggle", "rtc/offer", "mode",
-                    "camera/status", "camera/toggle", "follow/video", "follow/eis",
+                    "camera/status", "camera/toggle", "follow/video", "follow/eis", "follow/uwb",
                 }
                 if suffix not in allowed:
                     self.send_json(404, {"error": "unknown robot API"})
@@ -907,6 +921,15 @@ class Go2WebNode(Node):
                         self.send_json(503, {"error": "robot controller is not running"})
                         return
                     payload = self.body()
+                    if path == "/api/follow/uwb":
+                        if (node.uwb_pub is None or not isinstance(payload, dict)
+                                or type(payload.get("enabled")) is not bool):
+                            raise CommandError("invalid UWB range request")
+                        with node._lock:
+                            node._uwb_requested = payload["enabled"]
+                            node.uwb_pub.publish(Bool(data=node._uwb_requested))
+                        self.send_json(200, {"enabled": payload["enabled"]})
+                        return
                     if path == "/api/follow/eis":
                         if (node.eis_pub is None or not isinstance(payload, dict)
                                 or type(payload.get("enabled")) is not bool):

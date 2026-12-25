@@ -4,6 +4,7 @@
  */
 #include "policy_adapter.hpp"
 #include "controller.hpp"
+#include "follow_limits.hpp"
 #include <filesystem>  // NOLINT(build/c++17)
 
 #include <algorithm>
@@ -567,7 +568,8 @@ rl_policy::PolicyExecutor& PolicyAdapter::executor(Mode mode) const {
 
 std::vector<float> PolicyAdapter::build_variant_observation(
     const RobotState& state, VelocityCommand command, const Action& previous, Mode mode, std::size_t index) const {
-    return observation_frame(mode, state, command_for_mode(command, mode, index), previous, variant(mode, index));
+    return observation_frame(mode, state, command_for_mode(command, mode, VelocitySource::kManual, index),
+        previous, variant(mode, index));
 }
 std::size_t PolicyAdapter::observation_term_offset(Mode mode, const std::string& key) const {
     const auto& terms = spec_for(mode).loaded.exec_cfg.obs_segments.front().terms;
@@ -649,9 +651,15 @@ std::vector<float> PolicyAdapter::observation_frame(Mode mode, const RobotState&
 const ModelSpec& PolicyAdapter::variant(Mode mode, std::size_t index) const { return models_.at(mode).at(index); }
 const ModelSpec& PolicyAdapter::spec_for(Mode mode) const { return variant(mode); }
 const Joints& PolicyAdapter::default_joint_position(Mode mode) const { return spec_for(mode).default_pos; }
-VelocityCommand PolicyAdapter::command_for_mode(VelocityCommand command, Mode mode, std::size_t index) const {
+VelocityCommand PolicyAdapter::command_for_mode(VelocityCommand command, Mode mode, VelocitySource source,
+    std::size_t index) const {
     if (!std::isfinite(command.vx) || !std::isfinite(command.vy) || !std::isfinite(command.yaw))
         throw std::invalid_argument("non-finite command");
+    if (mode == Mode::kWalk && source == VelocitySource::kPersonFollow) {
+        constexpr float kYaw = static_cast<float>(follow::kTurnRate);
+        return {std::clamp(command.vx, -0.30F, static_cast<float>(follow::kForward)),
+            std::clamp(command.vy, -0.26F, 0.26F), std::clamp(command.yaw, -kYaw, kYaw)};
+    }
     const auto& spec = variant(mode, index);
     return {std::clamp(command.vx, spec.vx_lo, spec.vx_hi), std::clamp(command.vy, spec.vy_lo, spec.vy_hi),
         std::clamp(command.yaw, spec.yaw_lo, spec.yaw_hi)};
@@ -906,7 +914,7 @@ using namespace detail;  // NOLINT(build/namespaces)
 
 std::vector<float> PolicyAdapter::build_observation(const RobotState& state, VelocityCommand command,
     const Action& previous, Mode mode, float reference_time, const std::vector<Joints>& sit_trajectory,
-    std::uint64_t policy_frame) const {
+    std::uint64_t policy_frame, VelocitySource source) const {
     if (mode == Mode::kRollover) {
         constexpr float kPhaseFrames = 185.F;
         const auto& spec = spec_for(mode);
@@ -921,7 +929,7 @@ std::vector<float> PolicyAdapter::build_observation(const RobotState& state, Vel
         return observation_frame(mode, state, {}, last_action, spec,
             {{"recovery_phase", {std::min(float(policy_frame) / kPhaseFrames, 1.F)}}});
     }
-    const auto observed_command = command_for_mode(command, mode);
+    const auto observed_command = command_for_mode(command, mode, source);
     if (mode == Mode::kSuperMimicRough) {
         constexpr std::uint64_t kPeriodFrames = 30U;  // 0.6 s at 50 Hz.
         const float phase = kTwoPi * static_cast<float>(policy_frame % kPeriodFrames) / kPeriodFrames;

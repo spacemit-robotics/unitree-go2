@@ -755,7 +755,7 @@ void Node::apply_follow_velocity(const unitree_go2::msg::FollowVelocity& msg, Ti
         {static_cast<float>(std::clamp(msg.twist.linear.x, -0.30, follow::kForward)),
             static_cast<float>(std::clamp(msg.twist.linear.y, -0.26, 0.26)),
             static_cast<float>(std::clamp(msg.twist.angular.z, -follow::kTurnRate, follow::kTurnRate))},
-        sent, deadline);
+        sent, deadline, VelocitySource::kPersonFollow);
 }
 
 void Node::end_agent_follow(TimePoint now) {

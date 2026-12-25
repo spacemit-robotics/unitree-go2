@@ -44,8 +44,8 @@ int main() {
     assert(turning.forward == 0 && turning.lateral == 0.04 && turning.turn == 0.65);
     view.obstacles.clear();
     for (int sign : {-1, 1}) {
-        const auto limited = command({1.2, 0, sign * 2.0});
-        assert(limited.forward == 1.0 && limited.turn == sign);
+        const auto limited = command({1.5, 0, sign * 2.5});
+        assert(limited.forward == 1.2 && limited.turn == sign * 2.0);
         assert(route.last.forward == limited.forward && route.last.turn == limited.turn);
         // Clipping yaw alone would widen the arc into the obstacle.
         FrontDepth tight;
@@ -56,7 +56,17 @@ int main() {
         Motion arc;
         assert(bend.collision(tight, {0.48, 0, sign * 1.0}, 1.95, 0.18) >= 0);
         assert(bend.curve(tight, straight, 1.95, 0.18, arc));
-        assert(arc.forward < 0.48 && std::abs(arc.turn - sign) < 1e-6);
+        assert(bend.collision(tight, arc, 1.95, 0.18) < 0);
+        // At 63 cm the full-speed turn would collide. A slower approach can take the same radius.
+        assert(bend.collision(tight, {0.48, 0, sign * 1.30}, 1.95, 0.18) >= 0);
+        assert(bend.curve(tight, {0.24, 0, 0}, 1.95, 0.18, arc));
+        assert(std::abs(arc.forward - 0.24) < 1e-6 && std::abs(arc.turn - sign * 0.65) < 1e-6);
+        assert(bend.collision(tight, arc, 1.95, 0.18) < 0);
+        // With more clearance the full turn fits, but clipping only yaw would hit the obstacle.
+        tight.obstacles = {{0.64, -sign * 0.10}};
+        assert(bend.collision(tight, {0.48, 0, sign * 1.0}, 1.95, 0.18) >= 0);
+        assert(bend.curve(tight, straight, 1.95, 0.18, arc));
+        assert(std::abs(arc.forward - 0.48) < 1e-6 && std::abs(arc.turn - sign * 1.30) < 1e-6);
         assert(bend.collision(tight, arc, 1.95, 0.18) < 0);
         tight.obstacles = {{0.48, sign * 0.01}};
         bend.last = {0.005, 0, sign * 1.0};
@@ -147,7 +157,7 @@ int main() {
         // In-place rotation does not project forward even with a distant target.
         route = {};
         v = command({0, 0, sign * 1.1});
-        assert(v.forward == 0 && v.lateral == 0 && v.turn == sign);
+        assert(v.forward == 0 && v.lateral == 0 && v.turn == sign * 1.1);
         // The initial pose fits, but the front disc hits this point during rotation.
         view.obstacles = {{0.43, sign * 0.18}};
         assert(!Detour::occupied(view, 0, 0, 0, 0.18));
@@ -343,7 +353,7 @@ int main() {
         v = route.apply(view, {-0.2, 0.1, sign * 0.55}, -0.2, 0.18, 0.04, true, true);
         assert(v.forward == -0.2 && v.lateral == 0 && v.turn * sign == 0.55);
         v = route.apply(view, {0, 0, sign * 1.55}, -0.2, 0.18, 0.04, true, true);
-        assert(v.forward == 0 && v.turn * sign == 1.0);
+        assert(v.forward == 0 && v.turn * sign == 1.55);
         view.obstacles = {{0.43, sign * 0.18}};
         v = route.apply(view, {-0.01, 0, sign * 0.90}, -0.2, 0.18, 0.04, true, true);
         assert(v.turn == 0 && v.lateral == 0);

@@ -546,13 +546,15 @@ Commands Controller::remember(Commands commands) {
     return commands;
 }
 
-void Controller::set_velocity(VelocityCommand command, TimePoint now, TimePoint valid_until) {
+void Controller::set_velocity(VelocityCommand command, TimePoint now, TimePoint valid_until,
+    VelocitySource source) {
     if (!std::isfinite(command.vx) || !std::isfinite(command.vy) || !std::isfinite(command.yaw)) {
         throw std::invalid_argument("velocity command contains NaN or infinity");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     velocity_ = command;
     velocity_at_ = now;
+    velocity_source_ = source;
     velocity_deadline_ = valid_until;
 }
 
@@ -564,10 +566,7 @@ VelocityCommand Controller::ramp_velocity(VelocityCommand target, TimePoint now)
     // The source command can arrive at either 20 Hz (web) or 50 Hz (SBUS), so
     // slew against elapsed steady-clock time rather than assuming a producer
     // period.  A bounded dt prevents a delayed callback from creating a jump.
-    const auto &spec = config_.policy_adapter->spec_for(mode_);
-    const VelocityCommand bounded_target{
-        std::clamp(target.vx, spec.vx_lo, spec.vx_hi), std::clamp(target.vy, spec.vy_lo, spec.vy_hi),
-        std::clamp(target.yaw, spec.yaw_lo, spec.yaw_hi)};
+    const auto bounded_target = config_.policy_adapter->command_for_mode(target, mode_, velocity_source_);
     const double linear_acceleration = expired ? 0.0 : config_.move_linear_acceleration;
     const double linear_deceleration = config_.move_linear_deceleration;
     const double yaw_acceleration = expired ? 0.0 : config_.move_yaw_acceleration;
@@ -1159,7 +1158,8 @@ PolicyRequest Controller::prepare_mode_observation(const RobotState &s, Velocity
     auto observation = mode_ == Mode::kSit
         ? config_.policy_adapter->build_sit_observation(config_.sit_reference, s, previous_,
             (policy_frame_ + 1U) * kSkillControlDt, sit_exit_start_.value_or(std::numeric_limits<float>::infinity()))
-        : config_.policy_adapter->build_observation(s, command, previous_, mode_, reference_time, {}, policy_frame_);
+        : config_.policy_adapter->build_observation(s, command, previous_, mode_, reference_time, {},
+            policy_frame_, velocity_source_);
     if (mode_ == Mode::kSuperMimicRough) {
         // SuperMimic consumes five complete frames, unlike the term-major CTS export.
         update_history<5>(supermimic_history_, supermimic_history_initialized_, observation, HistoryOrder::kOldestFirst);

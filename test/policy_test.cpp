@@ -98,9 +98,16 @@ void check_policy_contracts(const std::string& models) {
     near(walking[7], -.4F);
     near(walking[8], 1.F);
     const auto& limits = test_adapter().spec_for(Mode::kWalk);
-    near(limits.vx_hi, go2::follow::kForward);
-    near(limits.yaw_lo, -go2::follow::kTurnRate);
-    near(limits.yaw_hi, go2::follow::kTurnRate);
+    near(limits.vx_hi, 1.F);
+    near(limits.yaw_lo, -1.F);
+    near(limits.yaw_hi, 1.F);
+    for (float sign : {-1.F, 1.F}) {
+        const auto following = test_adapter().build_observation(state, {9.F, -3.F, sign * 4.F}, previous,
+            Mode::kWalk, 0.F, {}, 0, go2::VelocitySource::kPersonFollow);
+        near(following[6], go2::follow::kForward);
+        near(following[7], -.26F);
+        near(following[8], sign * go2::follow::kTurnRate);
+    }
     const go2::Joints walking_default{.1F, -.1F, .1F, -.1F, .8F, .8F, 1.F, 1.F,
         -1.5F, -1.5F, -1.5F, -1.5F};
     check_proprioception(walking, 9U, state, previous, Mode::kWalk, walking_default);
