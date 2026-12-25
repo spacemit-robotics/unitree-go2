@@ -246,20 +246,25 @@
 
   const followVideo = $("#follow-camera");
   const eisToggle = $("#follow-eis");
-  eisToggle.addEventListener("click", async () => {
-    const robot = selectedRobot;
-    eisToggle.disabled = true;
-    try {
-      const enabled = eisToggle.getAttribute("aria-pressed") !== "true";
-      const result = await request(api("follow/eis", robot), {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
-      });
-      if (!result.ok) throw new Error(result.payload.error);
-      if (robot === selectedRobot) clearBoxes();
-    } catch {
-      if (robot === selectedRobot) cameraStatus.textContent = "切换防抖失败";
-    }
-  });
+  const uwbToggle = $("#follow-uwb");
+  function bindFollowToggle(button, path, label) {
+    button.addEventListener("click", async () => {
+      const robot = selectedRobot;
+      button.disabled = true;
+      try {
+        const enabled = button.getAttribute("aria-pressed") !== "true";
+        const result = await request(api(path, robot), {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled }),
+        });
+        if (!result.ok) throw new Error(result.payload.error);
+        if (robot === selectedRobot) clearBoxes();
+      } catch {
+        if (robot === selectedRobot) cameraStatus.textContent = `切换${label}失败`;
+      }
+    });
+  }
+  bindFollowToggle(eisToggle, "follow/eis", "防抖");
+  bindFollowToggle(uwbToggle, "follow/uwb", "UWB 加强");
   const overlay = $("#follow-boxes");
   const pen = overlay.getContext("2d");
   let videoSession = null;
@@ -299,8 +304,9 @@
     clearBoxes();
     if (!Array.isArray(result.boxes) || !(result.ttl_ms > 0)) return;
     pen.font = "bold 17px sans-serif";
-    for (const item of result.boxes) {
-      const {box, roi, meters, locked} = item;
+    // Draw the selected target last so its range stays legible when boxes overlap.
+    const boxes = [...result.boxes].sort((a, b) => Number(!!a.locked) - Number(!!b.locked));
+    for (const {box, roi, meters, locked, range_source} of boxes) {
       if (![box, roi].every(r => Array.isArray(r) && r.length === 4 && r.every(Number.isFinite))) continue;
       pen.lineWidth = 3;
       pen.strokeStyle = locked ? "#36f493" : "#ffad33";
@@ -308,12 +314,24 @@
       pen.lineWidth = 1;
       pen.strokeStyle = "#39e4ff";
       pen.strokeRect(...roi);
-      const x = Math.max(1, Math.min(overlay.width - 76, box[0]));
-      const y = Math.max(20, box[1]);
-      pen.fillStyle = "#071116dc";
-      pen.fillRect(x, y - 20, 75, 20);
+      // The button controls availability. Only this box tells us which sensor supplied the distance.
+      const valid = Number.isFinite(meters) && meters > 0;
+      const distance = valid ? meters.toFixed(2) + " m" : "-- m";
+      const source = locked && valid && (range_source === "uwb" ? "UWB" : range_source === "depth" ? "深度" : "");
+      const badge = source ? Math.ceil(pen.measureText(source).width) + 12 : 0;
+      const width = badge + Math.ceil(pen.measureText(distance).width) + 12;
+      const x = Math.max(1, Math.min(overlay.width - width - 1, box[0]));
+      const y = Math.max(0, Math.min(overlay.height - 24, box[1] - 24));
+      pen.fillStyle = "#071116ed";
+      pen.fillRect(x, y, width, 24);
+      if (source) {
+        pen.fillStyle = range_source === "uwb" ? "#ffc251" : "#56e5ff";
+        pen.fillRect(x, y, badge, 24);
+        pen.fillStyle = "#071116";
+        pen.fillText(source, x + 6, y + 18);
+      }
       pen.fillStyle = "#fff";
-      pen.fillText(Number.isFinite(meters) && meters > 0 ? meters.toFixed(2) + " m" : "-- m", x + 4, y - 4);
+      pen.fillText(distance, x + badge + 6, y + 18);
     }
     boxTimeout = window.setTimeout(clearBoxes, Math.min(250, result.ttl_ms));
   }
@@ -437,6 +455,12 @@
     followAuto = followPreview && status.person_follow_enabled === true;
     followReady = followPreview && status.person_follow_ready === true;
     $("#follow-page").hidden = !available;
+    uwbToggle.hidden = !available || typeof status.uwb_enabled !== "boolean";
+    uwbToggle.disabled = !followPreview || !robotOnline || switchingRobot;
+    uwbToggle.setAttribute("aria-pressed", String(!!status.uwb_enabled));
+    uwbToggle.classList.toggle("selected", !!status.uwb_enabled);
+    uwbToggle.textContent = !status.uwb_enabled ? "UWB 加强关" :
+      (status.uwb_active ? "UWB 测距中" : status.uwb_ready ? "UWB 加强开" : "UWB 无信号");
     eisToggle.hidden = !available || !status.eis_available;
     eisToggle.disabled = !followPreview || !robotOnline || switchingRobot;
     eisToggle.setAttribute("aria-pressed", String(!!status.eis_enabled));

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import termios
 import time
 
 import cv2
@@ -20,19 +21,31 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from unitree_go2.msg import FollowVelocity
+
+
+def uwb_position(cm, angle):
+    frame = bytearray.fromhex("ff ff ff ff 00 25 1c e8 20 01 01 02 00 00 14 3b 00 00 14 3b "
+                              "00 00 00 00 00 00 00 00 12 34 0f 4b bb 00 00 00 00")
+    frame[20:24] = cm.to_bytes(4, "big")
+    frame[24:26] = angle.to_bytes(2, "big", signed=True)
+    for byte in frame[:-1]:
+        frame[-1] ^= byte
+    return frame
 
 
 def replay(node, executable, models, image):
     # Remap both sides, including status and commands, even if a robot is on this domain.
     prefix = f"/go2_replay_{os.getpid()}/"
-    topics = ["status", "body_imu", "cmd_vel", "sim/rgb", "sim/depth", "sim/camera_info"]
+    topics = ["uwb", "status", "body_imu", "cmd_vel", "sim/rgb", "sim/depth", "sim/camera_info"]
     # Rotate the optical mount about base Z and shift it to the left.
     yaw = 0.10
     c, s = math.cos(yaw / 2), math.sin(yaw / 2)
     a, b = (c + s) / 2, (c - s) / 2
+    master, slave = os.openpty()
     args = [str(executable), "--ros-args", "-p", f"model_path:={models / 'yolov8n_352x640_no_dfl.q.onnx'}",
+            "-p", f"uwb_device:={os.ttyname(slave)}",
             "-p", f"tracker_model_path:={models / 'avtrack_deit_depth6.q.onnx'}",
             "-p", "base_from_left.translation:=[0.28, 0.12, 0.12]",
             "-p", f"base_from_left.quaternion_xyzw:={[-a, b, -b, a]}",
@@ -42,6 +55,7 @@ def replay(node, executable, models, image):
         args.extend(["-r", f"{original}{topic}:={prefix}{topic}"])
 
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    uwb = node.create_publisher(Bool, prefix + "uwb", qos)
     mode = node.create_publisher(String, prefix + "mode", qos)
     clock = node.create_publisher(Clock, prefix + "clock", 1)
     rgb_pub = node.create_publisher(Image, prefix + "sim/rgb", 2)
@@ -79,7 +93,7 @@ def replay(node, executable, models, image):
             rclpy.spin_once(node, timeout_sec=.01)
         return condition()
 
-    def run(seconds, start, send_frames=True, send_depth=True):
+    def run(seconds, start, send_frames=True, send_depth=True, packet=None):
         nonlocal stamp_ns
         velocities.clear()
         states.clear()
@@ -89,6 +103,8 @@ def replay(node, executable, models, image):
                 mode.publish(String(data=json.dumps({
                     "person_follow_enabled": start > 0, "person_follow_preview": True, "person_follow_start_ns": start,
                 })))
+            if packet:
+                os.write(master, packet)
             if send_frames:
                 rgb.header.stamp = depth.header.stamp = info.header.stamp = Time(nanoseconds=stamp_ns).to_msg()
                 if send_depth:
@@ -107,7 +123,7 @@ def replay(node, executable, models, image):
 
     child = subprocess.Popen(args)
     try:
-        publishers = (clock, mode, rgb_pub, depth_pub, info_pub)
+        publishers = (clock, mode, uwb, rgb_pub, depth_pub, info_pub)
         assert wait_for(lambda: all(pub.get_subscription_count() for pub in publishers), 20), "discovery timed out"
         clock.publish(Clock(clock=Time(nanoseconds=stamp_ns).to_msg()))
         run(1.2, 0)
@@ -138,6 +154,52 @@ def replay(node, executable, models, image):
         assert any(s["local_avoid"] and s["depth_fresh"] for s in states), "front depth unavailable"
         # Keep the target visible, but place a close wall below all three torso samples.
         clear = bytes(depth.data)
+        # Remove depth from every torso but keep the front view and the visual track.
+        missing = np.full((288, 384), 2.5, np.float32)
+        for box in states[-1]["boxes"]:
+            x, y, w, h = box["roi"]
+            missing[y:y + h, x:x + w] = 0
+        depth.data = missing.tobytes()
+        assert not states[-1]["uwb_ready"]
+        original = termios.tcgetattr(slave)
+        uwb.publish(Bool(data=True))
+        assert wait_for(lambda: termios.tcgetattr(slave)[4] == termios.B115200, 2)
+        run(.12, session, packet=uwb_position(455, 179))
+        assert states[0]["uwb_active"] and states[0]["body_range_m"] == 4.75, states[0]
+        assert not states[0]["people_with_depth"] and states[0]["avtrack"]
+        assert [(b["range_source"], b["meters"]) for b in states[0]["boxes"] if b["locked"]] == [("uwb", 4.75)]
+        assert all(b["range_source"] == "none" for b in states[0]["boxes"] if not b["locked"])
+        assert all(b["meters"] == 0 for b in states[0]["boxes"] if not b["locked"])
+        assert any(v[0] > 0 for v in velocities), "no forward command during distant UWB fallback"
+        bearing = states[0]["yaw_rad"]
+        run(.12, session, packet=uwb_position(320, -179))
+        assert math.isclose(states[0]["body_range_m"], 3.4) and abs(states[0]["yaw_rad"] - bearing) < 1e-6
+        run(.12, session, packet=uwb_position(70, 0))
+        assert math.isclose(states[0]["body_range_m"], .9) and all(v[0] <= 0 for v in velocities)
+        depth.data = clear
+        run(.12, session, packet=uwb_position(602, 0))
+        assert states[0]["locked"] and not states[0]["uwb_active"] and states[0]["body_range_m"] < 3
+        assert [b["range_source"] for b in states[0]["boxes"] if b["locked"]] == ["depth"]
+        # Front obstacles and the depth watchdog retain priority during fallback.
+        missing[201:, :] = .26
+        depth.data = missing.tobytes()
+        run(1.2, session, packet=uwb_position(475, 10))
+        assert states[-1]["uwb_active"] and all(v[0] <= 0 for v in velocities[-3:])
+        run(.72, session, send_depth=False, packet=uwb_position(475, 10))
+        assert not states[-1]["locked"] and not any(map(any, velocities[-3:]))
+        corrupt = uwb_position(735, 0)
+        corrupt[-1] ^= 1
+        run(.72, session, packet=corrupt)
+        assert not states[-1]["uwb_ready"] and not states[-1]["locked"]
+        run(.36, session, packet=uwb_position(455, 0))
+        assert states[-1]["uwb_active"]
+        uwb.publish(Bool(data=False))
+        assert wait_for(lambda: termios.tcgetattr(slave) == original, 2)
+        run(.12, session)
+        assert not states[-1]["uwb_active"] and not states[-1]["locked"]
+        depth.data = clear
+        run(1.2, session)
+        print("PASS: immediate stereo/UWB switches, camera bearing, front wall, stale depth, checksum, off")
         wall = np.full((288, 384), 2.5, np.float32)
         wall[201:, :] = 0.26
         depth.data = wall.tobytes()
@@ -160,6 +222,8 @@ def replay(node, executable, models, image):
         assert not any(map(any, velocities[-3:])), "status timeout failed"
         print("PASS: detection, AVTrack, front wall, recovery, depth/frame/status timeout, reacquisition")
     finally:
+        os.close(slave)
+        os.close(master)
         if child.poll() is None:
             child.send_signal(signal.SIGINT)
             try:

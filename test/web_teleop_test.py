@@ -603,6 +603,34 @@ class WebHttpTests(unittest.TestCase):
                     self.assertEqual(self.node._navigation_enabled, mode == "navigation")
                     self.assertEqual(self.node._ai_agent_enabled, mode == "ai_agent")
 
+    def test_uwb_button_and_range_hint(self):
+        self.node._lock = threading.Lock()
+        self.node.uwb_pub = Mock()
+        self.node._lights = {"person_follow_preview": True, "person_follow_enabled": True}
+        with patch.dict(namespace, {"Bool": SimpleNamespace}):
+            self.assertEqual(self.request("follow/uwb", {"enabled": 1})[0], 400)
+            self.node.uwb_pub.publish.assert_not_called()
+            for enabled in (True, False):
+                body = {"enabled": enabled}
+                self.assertEqual(self.request("follow/uwb", body), (200, body))
+                self.node.uwb_pub.publish.assert_called_with(SimpleNamespace(data=enabled))
+                self.assertIs(self.node._uwb_requested, enabled)
+        state = {"people": 1, "locked": True, "people_with_depth": 0, "fresh": True, "uwb_active": True,
+                 "uwb_ready": True, "local_avoid": True, "depth_fresh": True, "stamp_ns": time.time_ns(), "boxes": []}
+        namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+        self.assertIn("UWB", self.node._follow_hint)
+        self.assertTrue(self.node._uwb_active and self.node._uwb_ready)
+        for source in ("uwb", "depth"):
+            state.update(uwb_active=source == "uwb", stamp_ns=time.time_ns(),
+                         boxes=[{"locked": True, "meters": 2.23, "range_source": source}])
+            namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+            overlay = namespace["follow_overlay"](self.node)
+            self.assertEqual(overlay["stamp"], str(state["stamp_ns"]))
+            self.assertEqual(overlay["boxes"], state["boxes"])
+        state["depth_fresh"] = False
+        namespace["follow_status"](self.node, SimpleNamespace(data=json.dumps(state)))
+        self.assertFalse(self.node._follow_avoid)
+
     def test_follow_status_distinguishes_detection_from_lock(self):
         self.node._lock = threading.Lock()
         self.node._lights = {"person_follow_preview": True}

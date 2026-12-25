@@ -74,9 +74,11 @@ struct ModelSpec {
 class PolicyAdapter {
 public:
     PolicyAdapter(const std::string& yaml_path, const std::string& model_directory);
+    VelocityCommand command_for_mode(VelocityCommand, Mode, VelocitySource source = VelocitySource::kManual,
+        std::size_t index = 0) const;
     std::vector<float> build_observation(const RobotState&, VelocityCommand, const Action& previous, Mode mode,
         float reference_time = 0.0F, const std::vector<Joints>& sit_trajectory = {},
-        std::uint64_t policy_frame = 0) const;
+        std::uint64_t policy_frame = 0, VelocitySource source = VelocitySource::kManual) const;
     std::vector<float> build_sit_observation(const std::vector<Joints>& trajectory, const RobotState&, const Action&,
         float time, float stand_start = std::numeric_limits<float>::infinity()) const;
     Joints sit_hardware_targets(const std::vector<Joints>& trajectory, const Action&, float time,
@@ -101,7 +103,6 @@ private:
     friend class Policy;
     // Call only while holding execution_mutex_; each mode loads one session.
     rl_policy::PolicyExecutor& executor(Mode) const;
-    VelocityCommand command_for_mode(VelocityCommand, Mode, std::size_t index = 0) const;
     const Joints& default_joint_position(Mode mode) const;
     std::vector<float> observation_frame(Mode, const RobotState&, VelocityCommand, const Action&, const ModelSpec&,
         const std::unordered_map<std::string, std::vector<float>>& custom = {}) const;

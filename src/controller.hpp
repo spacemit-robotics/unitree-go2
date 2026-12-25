@@ -12,6 +12,7 @@
 
 namespace go2 {
 using Action = Joints;
+enum class VelocitySource { kManual, kPersonFollow };
 struct VelocityCommand { float vx{0}, vy{0}, yaw{0}; };
 
 constexpr Joints kCrouchPose{0, 1.36F, -2.65F, 0, 1.36F, -2.65F,
@@ -82,7 +83,8 @@ struct ControllerStatus {
 class Controller final {
     public:
     explicit Controller(ControllerConfig config);
-    void set_velocity(VelocityCommand, TimePoint now, TimePoint valid_until = TimePoint::max());
+    void set_velocity(VelocityCommand, TimePoint now, TimePoint valid_until = TimePoint::max(),
+        VelocitySource source = VelocitySource::kManual);
     ModeResult set_mode(Mode, const RobotState&, TimePoint now, bool finish_motion = false);
     ModeResult step_rollover(const RobotState&, TimePoint now);
     Commands tick(const RobotState&, TimePoint now);
@@ -123,6 +125,7 @@ class Controller final {
     mutable std::mutex mutex_;
     Mode mode_{Mode::kPassive};
     std::uint64_t generation_{0};
+    VelocitySource velocity_source_{VelocitySource::kManual};
     VelocityCommand velocity_{};
     VelocityCommand ramped_velocity_{};
     TimePoint velocity_at_{}, transition_at_{}, policy_at_{};

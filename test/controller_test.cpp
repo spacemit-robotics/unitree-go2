@@ -448,6 +448,24 @@ int main() {
         brake(c.tick(fresh(4.14), at(4.14)));
     }
 
+    // Verify both limits after slew and final policy observation assembly.
+    for (auto source : {go2::VelocitySource::kManual, go2::VelocitySource::kPersonFollow}) {
+        go2::Controller c(test_controller_config());
+        stand(c);
+        assert(c.set_mode(Mode::kWalk, fresh(2), at(2)).accepted);
+        for (int i = 0; i <= 100; ++i) {
+            const double t = 2.2 + 0.02 * i;
+            c.set_velocity({1.4F, 0.F, 2.5F}, at(t), at(t + 0.2), source);
+            const auto request = c.prepare_policy(fresh(t), at(t));
+            if (i == 100) {
+                assert(request);
+                const bool following = source == go2::VelocitySource::kPersonFollow;
+                near(request->observation[6], following ? 1.2F : 1.F);
+                near(request->observation[8], following ? 2.F : 1.F);
+            }
+        }
+    }
+
     // A stalled follower cannot keep accelerating on an expired observation.
     {
         go2::Controller c(test_controller_config());

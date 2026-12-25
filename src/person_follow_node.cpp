@@ -39,6 +39,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/imu.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
@@ -49,6 +50,7 @@
 #include "follow_association.hpp"
 #include "follow_detour.hpp"
 #include "follow_prediction.hpp"
+#include "follow_uwb.hpp"
 
 namespace {
 
@@ -58,6 +60,7 @@ using TrackingTime = std::chrono::nanoseconds;
 constexpr int kWidth = 384;
 constexpr int kHeight = 288;
 constexpr float kMaxDepth = 6.0F;
+constexpr double kUwbForwardOffset = 0.20;  // Antenna ahead of base_link, in meters.
 constexpr double kFollowDistance = 1.0;
 using go2::follow::kForward;
 using go2::follow::kTurnRate;
@@ -165,34 +168,33 @@ std::optional<float> depth_at(const cv::Mat& depth, const cv::Rect& roi) {
 
 // Start each lock from the valid detection nearest the image center.
 // Require AVTrack and continuity with the last or predicted box.
-std::optional<size_t> select_person(const std::vector<Person>& people, const Person* previous,
-    const std::optional<cv::Rect>& tracked, const std::optional<cv::Rect>& predicted = {}) {
-    if (previous && !tracked) return std::nullopt;
+const Person* select_person(const std::vector<Person>& people, const Person* previous,
+    const std::optional<cv::Rect>& tracked, const std::optional<cv::Rect>& predicted, bool range_available) {
+    if (previous && !tracked) return nullptr;
     const cv::Point2f aim(kWidth * 0.5F, kHeight * 0.5F);
-    std::optional<size_t> match;
+    const Person* match = nullptr;
     std::pair<float, float> best{};
-    for (size_t i = 0; i < people.size(); ++i) {
-        const auto& person = people[i];
-        if (!person.depth || !person.depth_roi) continue;
+    for (const auto& person : people) {
+        if ((!person.depth && !range_available) || !person.depth_roi) continue;
         // Shared depth pixels cannot reliably be assigned to a particular person.
         const auto sample = *person.depth_roi;
         if (std::any_of(people.begin(), people.end(), [&](const Person& other) {
                 return &other != &person && (other.box & sample).area() > 0;
             })) continue;
         const auto offset = center(person.box) - aim;
-        auto rank = std::make_pair(offset.dot(offset), *person.depth);
+        auto rank = std::make_pair(offset.dot(offset), person.depth.value_or(INFINITY));
         if (previous) {
             const float affinity = overlap(person.box, *tracked);
             const float continuity = overlap(person.box, previous->box);
             // A fast turn can separate consecutive boxes. Still require a
-            // strong tracker match and a real, unambiguous depth observation.
+            // strong tracker match. Only compare successive optical depths.
             const bool recovered = predicted && affinity >= 0.30F && overlap(person.box, *predicted) >= 0.20F;
             if (affinity < 0.10F || (continuity < 0.05F && !recovered) ||
-                std::abs(*person.depth - *previous->depth) > 0.65F) continue;
+                (person.depth && previous->depth && std::abs(*person.depth - *previous->depth) > 0.65F)) continue;
             rank = {-affinity, -continuity};
         }
         if (!match || rank < best) {
-            match = i;
+            match = &person;
             best = rank;
         }
     }
@@ -421,7 +423,7 @@ private:
 struct DirectFollow {
     double range{}, bearing{}, forward{}, lateral{}, turn{};
     TrackingTime observed{}, measured{}, tick{};
-    bool close_sample{}, retreating{};
+    bool close_sample{}, retreating{}, using_uwb{};
     double latest_bearing{}, lead{};
 
     void stop_retreat() {
@@ -429,7 +431,8 @@ struct DirectFollow {
         if (forward < 0.0) forward = 0.0;
     }
 
-    void observe(double meters, double radians, TrackingTime now, double steering_lead, bool new_depth) {
+    void observe(double meters, double radians, TrackingTime now, double steering_lead,
+        bool new_range, bool uwb) {
         latest_bearing = radians;
         lead = steering_lead;
         if (observed == TrackingTime{} || now - observed >= kVisionTimeout) {
@@ -440,8 +443,11 @@ struct DirectFollow {
             bearing += alpha * (radians - bearing);
         }
         observed = now;
-        if (!new_depth) return;
-        if (measured == TrackingTime{} || now - measured >= kVisionTimeout) {
+        // Switch immediately in both directions. Never smooth a radio measurement.
+        const bool changed = uwb != using_uwb;
+        using_uwb = uwb;
+        if (!new_range && !changed) return;
+        if (uwb || changed || measured == TrackingTime{} || now - measured >= kVisionTimeout) {
             range = meters;
         } else {
             const double dt = std::chrono::duration<double>(now - measured).count();
@@ -532,6 +538,21 @@ public:
             }, options);
         commands_ = create_publisher<unitree_go2::msg::FollowVelocity>(topic("cmd_vel"), rclcpp::SensorDataQoS());
         state_ = create_publisher<std_msgs::msg::String>(topic("status"), 1);
+        const auto device = declare_parameter("uwb_device", std::string{});
+        uwb_sub_ = create_subscription<std_msgs::msg::Bool>(topic("uwb"), rclcpp::QoS(1).transient_local(),
+            [this, device](std_msgs::msg::Bool::ConstSharedPtr request) {
+                if (request->data) {
+                    if (!uwb_.start(device.empty() ? go2::follow::uwb_device() : device))
+                        RCLCPP_WARN(get_logger(), "UWB serial unavailable, continuing with stereo only");
+                } else {
+                    uwb_.stop();
+                    std::lock_guard lock(control_mutex_);
+                    if (servo_.using_uwb) {
+                        servo_ = {};
+                        measurement_stamp_ = builtin_interfaces::msg::Time();
+                    }
+                }
+            });
         mode_sub_ = create_subscription<std_msgs::msg::String>("/go2/status",
             rclcpp::QoS(1).transient_local(), [this](std_msgs::msg::String::ConstSharedPtr status) {
                 const auto data = nlohmann::json::parse(status->data, nullptr, false);
@@ -822,6 +843,9 @@ private:
         const auto aligned = depth_ns <= frame_ns + 50000000 && fresh(depth_stamp);
         if (aligned) measure(people, depth, depth_ns);
 
+        // Nonblocking, on the image callback group. Never touch the serial port from the command timer.
+        const auto uwb_range = uwb_.read_latest(TrackingTime(get_clock()->now().nanoseconds()));
+        const rclcpp::Time radio_stamp(uwb_.received().count(), RCL_ROS_TIME);
         std::unique_lock lock(control_mutex_);
         const auto session = follow_start_ns_;
         std::optional<cv::Rect> tracked, predicted;
@@ -857,26 +881,28 @@ private:
             last_frame_stamp_ = source.stamp;
         }
         const auto* previous = session > 0 && last_person_ ? &*last_person_ : nullptr;
+        const bool radio_ready = uwb_range && fresh(radio_stamp) && radio_stamp.nanoseconds() >= session;
         auto match = valid && fresh(depth_stamp) && depth_ns >= session ?
-            select_person(people, previous, tracked, predicted) : std::nullopt;
+            select_person(people, previous, tracked, predicted, radio_ready) : nullptr;
+        bool using_uwb = false;
         if (match) {
-            const auto& person = people[*match];
-            distance_ = *person.depth;
+            const auto& person = *match;
+            using_uwb = !person.depth;
             const double image_right = std::atan2(center(person.box).x - source.cx, source.fx);
             const auto sample = center(*person.depth_roi);
-            const tf2::Vector3 point((sample.x - source.cx) * distance_ / source.fx,
-                (sample.y - source.cy) * distance_ / source.fy, distance_);
+            // A radio range is already in metres at the robot. It is not optical Z.
+            // In fallback use only the rotated camera ray for steering, with no UWB angle.
             const auto& t = source.left_from_depth;
-            target_left_.setValue(t[0] * point.x() + t[1] * point.y() + t[2] * point.z() + t[3],
-                t[4] * point.x() + t[5] * point.y() + t[6] * point.z() + t[7],
-                t[8] * point.x() + t[9] * point.y() + t[10] * point.z() + t[11]);
-
-            const auto body = base_from_left_ * target_left_;
-            body_range_ = std::hypot(body.x(), body.y());
+            const tf2::Matrix3x3 rotation_to_left(t[0], t[1], t[2], t[4], t[5], t[6], t[8], t[9], t[10]);
+            const tf2::Vector3 ray((sample.x - source.cx) / source.fx, (sample.y - source.cy) / source.fy, 1);
+            const auto left = rotation_to_left * ray;
+            const auto body = using_uwb ? base_from_left_.getBasis() * left :
+                base_from_left_ * (left * person.depth.value() + tf2::Vector3(t[3], t[7], t[11]));
+            body_range_ = using_uwb ? *uwb_range + kUwbForwardOffset : std::hypot(body.x(), body.y());
             yaw_ = std::atan2(body.y(), body.x());
             if (!std::isfinite(body_range_) || !std::isfinite(yaw_) || body.x() <= 0.0) {
                 reset_target();
-                match.reset();
+                match = nullptr;
             } else {
                 if (session > 0) {
                     const double down = std::atan2(center(person.box).y - source.cy, source.fy);
@@ -886,9 +912,10 @@ private:
                         tracker_.initialize(rgb, person.box);
                         motion_.reset(image_right, down);
                     }
-                    const bool new_depth = depth_ns > rclcpp::Time(measurement_stamp_).nanoseconds();
-                    servo_.observe(body_range_, yaw_, current, motion_.steering_lead(yaw_), new_depth);
-                    measurement_stamp_ = depth_stamp;
+                    const auto stamp = using_uwb ? radio_stamp : rclcpp::Time(depth_stamp);
+                    const bool new_range = stamp > rclcpp::Time(measurement_stamp_);
+                    servo_.observe(body_range_, yaw_, current, motion_.steering_lead(yaw_), new_range, using_uwb);
+                    measurement_stamp_ = stamp;
                 }
                 last_person_ = person;
                 last_match_ = current;
@@ -900,9 +927,10 @@ private:
         const auto with_depth = std::count_if(people.begin(), people.end(),
             [](const Person& person) { return person.depth.has_value(); });
         nlohmann::json info{{"frame_index", source.index}, {"people", people.size()},
+            {"uwb_ready", radio_ready}, {"uwb_active", using_uwb && match != nullptr},
             {"people_with_depth", with_depth}, {"fresh", valid}, {"local_avoid", true},
             {"depth_fresh", fresh(front_stamp_)}, {"detour", detour_.state},
-            {"locked", match.has_value()}, {"avtrack", session > 0 && previous != nullptr}};
+            {"locked", match != nullptr}, {"avtrack", session > 0 && previous != nullptr}};
         if (match) {
             info["body_range_m"] = body_range_;
             info["yaw_rad"] = yaw_;
@@ -911,10 +939,11 @@ private:
         info["depth_ns"] = depth_ns;
         info["stamp_ns"] = frame_ns;
         auto& boxes = info["boxes"] = nlohmann::json::array();
-        for (size_t i = 0; i < people.size(); ++i) {
-            const auto& person = people[i];
+        for (const auto& person : people) {
+            const bool locked = match == &person;
             boxes.push_back({{"box", video_box(person.box)}, {"roi", video_box(*person.depth_roi)},
-                {"locked", match && *match == i}, {"meters", person.depth.value_or(0.F)}});
+                {"locked", locked}, {"range_source", locked && using_uwb ? "uwb" : (person.depth ? "depth" : "none")},
+                {"meters", locked && using_uwb ? body_range_ : person.depth.value_or(0.F)}});
         }
         std_msgs::msg::String status;
         status.data = info.dump();
@@ -938,7 +967,8 @@ private:
     DirectFollow servo_;
     double body_range_{};
     tf2::Transform base_from_left_;
-    tf2::Vector3 target_left_{0, 0, 0};
+    go2::follow::UwbRange uwb_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr uwb_sub_;
 #ifdef GO2_PERSON_FOLLOW_SIM
     rclcpp::Subscription<Image>::SharedPtr sim_rgb_sub_, sim_depth_sub_;
     rclcpp::Subscription<CameraInfo>::SharedPtr sim_info_sub_;
@@ -960,7 +990,7 @@ private:
     int64_t follow_start_ns_{}, last_frame_ns_{};
     TrackingTime last_frame_at_{}, last_match_{}, mode_received_at_{};
     builtin_interfaces::msg::Time stamp_, last_frame_stamp_;
-    double distance_{}, yaw_{};
+    double yaw_{};
     rclcpp::CallbackGroup::SharedPtr command_group_;
     rclcpp::TimerBase::SharedPtr timer_;
     std::mutex control_mutex_;
