@@ -169,6 +169,8 @@ install(DIRECTORY policy DESTINATION share/${PROJECT_NAME} OPTIONAL
 if("$ENV{GO2_INSTALL_AGENT}" STREQUAL "ON")
   include(integrations/omni_agent/install.cmake)
 endif()
+install(FILES scripts/go2_mapping.py scripts/go2_web_services.py DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/go2_web_services.sh DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/web_teleop_server.py scripts/go2_network.py
         scripts/download_models_go2.py
         scripts/start-go2.sh DESTINATION lib/${PROJECT_NAME})
@@ -225,6 +227,8 @@ if(BUILD_TESTING)
     ENVIRONMENT "ROS_DOMAIN_ID=195;ROS_LOCALHOST_ONLY=1;LD_PRELOAD=$<TARGET_FILE:no_hardware_io>")
   add_test(NAME go2_agent_dependencies COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/agent_dependencies_test.py)
+  add_test(NAME go2_mapping COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/go2_mapping_test.py)
   add_test(NAME go2_web_teleop COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/web_teleop_test.py)
   set_tests_properties(go2_web_teleop PROPERTIES TIMEOUT 15)

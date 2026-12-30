@@ -134,6 +134,7 @@ button.danger { border-color: rgba(255,104,114,.48); color: #ffb1b6; }
 .passive-top { min-width: 0; min-height: 34px; padding: 6px 8px; font-size: 14px; font-weight: 900; }
 
 .fixed { grid-column: 1 / 4; grid-row: 3; display: flex; align-items: center; justify-content: center; gap: 6px; overflow-x: auto; white-space: nowrap; }
+.fixed .page-button:disabled { color: #9aa4aa; background: #242e35; border-color: #45515a; }
 .fixed button { flex: 0 0 auto; padding: 6px 11px; }
 .page-button { min-width: 34px; }
 
@@ -168,3 +169,53 @@ dialog::backdrop { background: rgba(4,9,12,.82); backdrop-filter: blur(8px); }
   .app { min-width: 680px; min-height: 430px; filter: blur(10px); pointer-events: none; }
   .rotate-prompt { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: rgba(4,9,12,.82); backdrop-filter: blur(8px); }
 }
+
+/* Service pages keep both stop buttons and the manual page selector accessible. */
+.site-page {grid-template-columns: repeat(3,minmax(0,1fr)); grid-template-rows:repeat(2,minmax(0,1fr)); padding:0; gap:5px}
+.site-page button {min-height:0; padding:3px 5px; font-size:clamp(12px,2.9vh,16px)}
+.pages-panel:has(.site-page.active) .page-status, .workspace[hidden], .workspace [hidden] {display:none}
+.workspace {grid-area:1/2/3/3; min-width:0; z-index:2; display:grid; grid-template-rows:auto minmax(0,1fr) auto auto; gap:3px}
+.app.working .camera {visibility:hidden}
+.app.split .workspace {grid-area:1/1/3/4}
+.app.split .joystick-panel {visibility:hidden}
+#site-top,#site-actions {display:flex;align-items:center;gap:4px;min-width:0}
+#site-top b {flex:1;color:var(--cyan);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#site-top button,#site-actions button,#site-actions select {font-size:clamp(11px,2.6vh,14px);padding:4px 8px;min-height:24px;border-radius:6px}
+#site-actions {justify-content:center}
+#site-actions:empty {display:none}
+#target {min-width:0;max-width:36%;background:#192731;border:1px solid #3a5260;color:#eef}
+#site-split {display:grid;grid-template-columns:1fr 1fr;min-height:0;gap:4px}
+#site-split.single {grid-template-columns:1fr}
+#site-split.video-only #chart,#site-split.map-only #left-eye {display:none}
+#chart,#left-eye {position:relative;display:grid;place-items:center;overflow:hidden;border-radius:7px;background:#09141b;color:#99b3bf;min-width:0;min-height:0}
+#chart canvas,#left-eye img {position:absolute;inset:0;width:100%;height:100%;object-fit:contain;touch-action:none}
+#chart canvas {cursor:crosshair}
+#chart span {pointer-events:none}
+#site-info {color:#dbedef;line-height:1.32;max-height:2.7em;min-height:1.3em;overflow:auto;font-size:clamp(10px,2.5vh,14px);text-align:center}
+#site-info.warn {color:#ffd19a}
+.app.split #site-top {margin:0 23%;min-height:36px}
+#site-dialog {max-height:75vh;overflow:auto;width:min(550px,88vw)}
+#site-list>div {display:flex;align-items:center;gap:6px;margin:7px 0}
+#site-list span {flex:1;word-break:break-word}
+#site-list small {display:block;color:var(--muted)}
+@media(max-height:450px){
+ .workspace {padding:3px;gap:2px}
+ #site-top button,#site-actions button,#site-actions select{padding:2px 5px}
+ .app.split #site-top {margin:0 26%;min-height:34px}
+ .pages-panel:has(.site-page.active){padding:4px}
+}
+
+.site-page button.selected:disabled {opacity:1}
+
+#map-task {position:absolute;inset:0;z-index:1;background:#091820;display:flex;flex-direction:column;justify-content:center;gap:clamp(4px,1.8vh,12px);padding:6% 8%;font-size:clamp(11px,2.9vh,16px);overflow:auto}
+#map-task>div:first-child {display:flex;justify-content:space-between;gap:6px;align-items:center}
+#map-stage {color:var(--cyan);overflow-wrap:anywhere}
+#map-time {font-variant-numeric:tabular-nums;color:#d6eaf4}
+#map-progress {accent-color:var(--cyan);width:100%;height:10px}
+#map-task small,#map-name small {color:#9ab4c0;line-height:1.45}
+#map-task #map-count {font-variant-numeric:tabular-nums;color:#e0eff6}
+#map-name form {display:grid;gap:14px;max-width:min(78vw,330px)}
+#map-name input {background:#0c1c25;border:1px solid #41606d;border-radius:8px;color:white;font-size:16px;padding:10px;width:100%}
+#map-name form>div {display:flex;justify-content:flex-end;gap:8px}
+#map-name button[value=record] {background:var(--cyan);color:#06212c}
+#map-task[hidden] {display:none}
