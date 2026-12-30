@@ -12,6 +12,9 @@ int main(int argc, char** argv) {
         auto node = std::make_shared<go2::Node>();
         rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions{}, 3);
         executor.add_node(node);
+        // Only the workers created by spin() should inherit this mask.
+        // Hardware, control and DDS threads have already been started.
+        go2::configure_executor_thread();
         executor.spin();
     } catch (const std::exception& e) {
         std::cerr << "Go2启动或运行失败：" << e.what() << '\n';

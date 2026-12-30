@@ -342,18 +342,19 @@ with tempfile.TemporaryDirectory() as temp:
     config = base / "robot.yaml"
     for profile, expected in (("new_bigcore", range(1, 7)), ("new_smallcore", (1, 2, 7))):
         lines = (root / "config/systemd" / f"{profile}.conf").read_text().splitlines()
-        assert "CPUAffinity=3" in lines and "AllowedCPUs=3" in lines
+        assert "CPUAffinity=3" in lines and "AllowedCPUs=3 6-7" in lines
         env = {}
         for line in lines:
             if line.startswith("Environment="):
                 env.update(item.split("=", 1) for item in shlex.split(line.removeprefix("Environment=")))
         assert env["GO2_AFFINITY_PROFILE"] == profile
-        assert env["GO2_CONTROL_CPU"] == env["GO2_MOTOR_CPU"] == env["GO2_WEB_CPUS"] == "3"
+        assert env["GO2_CONTROL_CPU"] == env["GO2_MOTOR_CPU"] == "3"
+        assert env["GO2_WEB_CPUS"] == env["GO2_EXECUTOR_CPU"] == "6,7"
         assert env["GO2_CONTROL_RR_PRIORITY"] == "9"
         with patch.dict(os.environ, env):
-            assert node_prefixes(board_profile=profile) == ["", "", "taskset -c 3"]
+            assert node_prefixes(board_profile=profile) == ["", "", "taskset -c 6,7"]
             control, radio, session, web = node_prefixes(board_profile=profile, person_follow="true")
-            assert (control, radio, web) == ("", "", "taskset -c 3")
+            assert (control, radio, web) == ("", "", "taskset -c 6,7")
             command = shlex.split(session)
             assert command[:2] == ["systemd-run", "--scope"]
             assert "--property=PartOf=go2.service" in command

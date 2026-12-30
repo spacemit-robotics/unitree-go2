@@ -142,6 +142,31 @@ std::array<float, 3> projected_gravity(const std::array<float, 4>& quaternion) {
 
 }  // namespace
 
+void configure_executor_thread() {
+    const char* value = std::getenv("GO2_EXECUTOR_CPU");
+    if (!value || std::string_view(value) == "-1")
+        return;
+    std::string_view remaining(value);
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    while (true) {
+        const auto comma = remaining.find(',');
+        const auto token = remaining.substr(0, comma);
+        int cpu = 0;
+        const auto end = token.data() + token.size();
+        const auto result = std::from_chars(token.data(), end, cpu);
+        if (result.ec != std::errc{} || result.ptr != end || cpu < 0 || cpu >= CPU_SETSIZE)
+            throw std::invalid_argument("GO2_EXECUTOR_CPU expects comma-separated CPU numbers");
+        CPU_SET(cpu, &mask);
+        if (comma == std::string_view::npos)
+            break;
+        remaining.remove_prefix(comma + 1);
+    }
+    const int error = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+    if (error != 0)
+        throw std::system_error(error, std::generic_category(), "pinning the Go2 ROS executor");
+}
+
 Node::Node() : rclcpp::Node("go2") {
     HardwareConfig h;
     robot_ = parameter(*this, "robot", std::string("go2"));
@@ -1074,7 +1099,7 @@ void Node::publish_status() {
         {"ros_domain_id", get_node_base_interface()->get_context()->get_domain_id()},
         {"board_profile", board_profile_}, {"backend", backend_},
         {"mode", mode_name(status.mode)}, {"protective_crouch", status.protective_crouch},
-        {"reason", status.reason},
+        {"settled", controller_->settled(state, sampled_at)}, {"reason", status.reason},
         {"rollover_segments", status.rollover_segments},
         {"rollover_step", status.rollover_step}, {"rollover_step_running", status.rollover_step_running},
         {"person_follow_available", person_follow_enabled_},

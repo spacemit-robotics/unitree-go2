@@ -147,6 +147,22 @@ class StatusUpdateTests(unittest.TestCase):
         )
         self.status = {"control_source": "sbus", "navigation_enabled": False, "ai_agent_enabled": True}
 
+    def test_settled_history_requires_continuous_web_control(self):
+        self.node._settled_since = None
+
+        def update(now, **changes):
+            state = dict(self.status, control_source="web", settled=True, ai_agent_enabled=False)
+            state.update(changes)
+            with patch.object(time, "monotonic", return_value=now):
+                namespace["update_lights"](self.node, SimpleNamespace(data=json.dumps(state)))
+            return self.node._settled_since
+
+        for t in (2.0, 2.2, 2.4, 2.6):
+            self.assertEqual(update(t), 2.0)
+        self.assertEqual(update(3.5), 3.5)
+        self.assertIsNone(update(3.6, control_source="sbus"))
+        self.assertIsNone(update(3.8, settled=False))
+
     def test_invalid_status_preserves_last_valid_state(self):
         for payload in (
             "{", "null", "[]", '"go2"', "{}", '{"control_source": "sbus"}',
@@ -330,6 +346,110 @@ class CameraTests(unittest.TestCase):
 
 
 class WifiStartupTests(unittest.TestCase):
+    def test_network_guard(self):
+        check = network_module["check_network_idle"]
+        idle = {"control_source": "web", "settled": True,
+                "connected": True, "person_follow_enabled": False, "person_follow_preview": False,
+                "person_follow_navigation_busy": False, "calibration_active": False, "ai_agent_enabled": False,
+                "navigation_enabled": False, "velocity": [0.0] * 3, "axes": [0.0] * 3}
+        with patch.dict(check.__globals__, {"urlopen": Mock(side_effect=ConnectionRefusedError())}):
+            check(idle)
+            for source in ("sbus", "terminal", None):
+                with self.assertRaises(ValueError):
+                    check(dict(idle, control_source=source))
+            for settled in (False, None):
+                with self.assertRaises(ValueError):
+                    check(dict(idle, settled=settled))
+            for key in ("ai_agent_enabled", "person_follow_preview", "calibration_active", "navigation_enabled"):
+                with self.assertRaises(ValueError):
+                    check({**idle, key: True})
+            with self.assertRaises(ValueError):
+                check(dict(idle, axes=[0.1, 0, 0]))
+        with patch.dict(check.__globals__, {"urlopen": Mock(side_effect=TimeoutError())}):
+            with self.assertRaises(ValueError):
+                check(idle)
+            for source in ("sbus", "terminal", None):
+                with self.assertRaises(ValueError):
+                    check(dict(idle, control_source=source))
+            for settled in (False, None):
+                with self.assertRaises(ValueError):
+                    check(dict(idle, settled=settled))
+
+    def test_mode_changes_close_old_membership_even_after_address_removal(self):
+        cls = network_module["RobotNetwork"]
+        net = cls.__new__(cls)
+        net._lock, net._peers = threading.Lock(), {}
+        net._bus, net._wifi_device = Mock(), Mock()
+        net._group = net._device_group = None
+        net._socket, net.logger = Mock(), Mock()
+        net.mode, net._ap_ssid, net._wifi_connected = "wifi", "AP", True
+        net.address, net.interface = "192.0.2.1", "wlan0"
+        env = cls._refresh_wifi.__globals__
+        sock = env["socket"]
+        with patch.object(sock, "socket", side_effect=lambda *a: Mock()), \
+                patch.object(env["dbus"], "Interface") as iface:
+            for mode, ip in ((3, "192.0.2.2"), (2, "192.0.2.1")) * 2:
+                previous = net._socket
+                net._wifi_device.Get.side_effect = ["/ip", "/ap", mode]
+                iface.return_value.Get.side_effect = [[{"address": ip, "prefix": 24}], b"Wi-Fi"]
+                net._refresh_wifi()
+                previous.close.assert_called_once()
+                self.assertEqual(net.address, ip)
+                joins = [c for c in net._socket.setsockopt.call_args_list
+                         if c.args[:2] == (sock.IPPROTO_IP, sock.IP_ADD_MEMBERSHIP)]
+                self.assertEqual(len(joins), int(mode == 2))
+
+    def test_wifi_reconnect_uses_device_record_even_when_another_robot_wins(self):
+        cls = network_module["RobotNetwork"]
+        net = cls.__new__(cls)
+        net.robot, net.mode = "dog-B", "wifi"
+        net._lock, net._peers = threading.Lock(), {"dog-A": {}}
+        net._group, net._device_group = Mock(), None
+        net._started_at = net._last_claim = 0
+        net._publish = Mock()
+        net._elect()
+        self.assertIsNone(net._group)
+        model = network_module["NetworkSwitch"]
+        sw = model.__new__(model)
+        sw.robot, sw.address, sw.ssid = net.robot, "192.0.2.1", {"wifi": "Home", "ap": "AP"}
+        sw.source, sw.target = "ap", "wifi"
+        host = sw.describe()["host"]
+        net._publish.assert_called_once_with(host, None)
+        self.assertNotEqual(host, "go2-sdk.local")
+        self.assertNotEqual(host, network_module["robot_hostname"]("dog-b"))
+
+    def test_network_switch_rollback(self):
+        switch = network_module["NetworkSwitch"]
+        obj = switch.__new__(switch)
+        obj.source, obj.target = "wifi", "ap"
+        obj.uuid = {"wifi": "id"}
+        obj.active = Mock(return_value=("id", "192.0.2.1"))
+        obj.activate = Mock()
+        with tempfile.TemporaryDirectory() as td:
+            obj.dropin = Path(td) / "network.conf"
+            obj.dropin.write_text("original")
+            reload_service = Mock(side_effect=[RuntimeError("reload failed"), None])
+            with patch.dict(switch.apply.__globals__, {"command": reload_service}):
+                with self.assertRaises(RuntimeError):
+                    obj.apply()
+            self.assertEqual(obj.dropin.read_text(), "original")
+            self.assertEqual([c.args for c in obj.activate.call_args_list], [("ap",), ("wifi",)])
+
+    def test_wait_for_address_during_dhcp(self):
+        network_type = network_module["RobotNetwork"]
+        network = network_type.__new__(network_type)
+        network.interface = "wlan0"
+        address = {"scope": "global", "local": "192.0.2.3", "prefixlen": 24}
+        responses = ["[]", '[{"addr_info":[]}]', json.dumps([{"addr_info": [address]}])]
+        with patch.dict(network_type._wait_for_address.__globals__, {"command": Mock(side_effect=responses)}), \
+                patch.object(time, "sleep") as sleep:
+            self.assertEqual(network._wait_for_address(), address)
+            self.assertEqual(sleep.call_count, 2)
+        with patch.dict(network_type._wait_for_address.__globals__, {"command": Mock(return_value="[]")}), \
+                patch.object(time, "monotonic", side_effect=[0, 11]):
+            with self.assertRaisesRegex(RuntimeError, "No IPv4 address on wlan0"):
+                network._wait_for_address()
+
     def test_ap_name_updates_new_and_existing_profiles(self):
         network_type = network_module["RobotNetwork"]
         globals_ = network_type.__init__.__globals__
@@ -524,6 +644,19 @@ class WebHttpTests(unittest.TestCase):
             return response.status, json.loads(response.read())
         finally:
             connection.close()
+
+    def test_network_switch_requires_local_identity_and_origin(self):
+        url = "/api/network"
+        host = "http://%s:%s" % self.server.server_address
+        headers = {"X-Go2-Robot": self.node.robot, "Content-Type": "application/json", "Origin": host}
+        self.network.switch_info.return_value = {"target": "ap"}
+        self.assertEqual(self.request(url)[0], 409)
+        self.assertEqual(self.request(url, headers=headers), (200, {"target": "ap"}))
+        self.assertEqual(self.request(url, {}, dict(headers, Origin="http://other"))[0], 403)
+        self.network.switch.assert_not_called()
+        data = {"robot": self.node.robot, "target": "ap", "name": "test", "confirmed": True}
+        self.assertEqual(self.request(url, data, headers)[0], 202)
+        self.network.switch.assert_called_once_with(data, self.node.status)
 
     def test_webrtc_network_failure_returns_json_and_allows_retry(self):
         self.node.control = Mock()
