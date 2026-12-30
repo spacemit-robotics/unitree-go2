@@ -767,6 +767,41 @@ ros2 topic hz /joint_states
 
 平地行走、导航、AI 和跟随共用 `walk` 策略。通过 `navigation_enabled`、`ai_agent_enabled` 和 `person_follow_enabled` 区分当前速度来源。缺少 `go2_supermimic_rough.onnx` 时仅影响手动 SuperMimic。切换输入时，主控会清除旧速度。建图、路径规划和 AI 决策由外部程序实现。
 
+### 5.9 Web 服务与地图（可选）
+
+先按 [Omni Agent 使用指南](omni-agent.md) 安装新版程序并核对本机配置。服务使用 8084 端口，请仅在可信局域网使用。为每台机器单独创建 `/etc/unitree-go2/web-navigation.json`，不要把地图、序列号或密钥放入仓库。下面是无默认地图的配置示例。
+
+```json
+{
+  "robot": "robot-a",
+  "domain": 220,
+  "serial": "REPLACE_WITH_BOARD_SERIAL",
+  "sdk": "/opt/unitree-go2-agent",
+  "root": "/var/lib/unitree-go2/maps-data",
+  "models": "/opt/unitree-go2-agent/models/vision",
+  "camera": "camera.json",
+  "calibration": "calibration.yaml",
+  "body_height": 0.4
+}
+```
+
+将 `robot`、`domain` 对应到 `robot.yaml` 的 `id`、`ros_domain_id`，`serial` 填本机 `/proc/device-tree/serial-number` 去掉末尾空字符后的值。按本机目录和实际高度调整路径及 `body_height`。建图和导航需要在 `root/config/` 放置相机配置、标定和 `stereo_navigation.yaml`，并准备配套的视觉模型。普通 Agent 无需地图。可用 `default` 指定已有地图目录名。
+
+在应用仓库根目录安装服务，启动前确认程序路径与服务文件中的 `ExecStart` 一致。
+
+```bash
+sudo install -m 644 config/systemd/go2-web-services.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start go2-web-services.service
+```
+
+从本机遥控网页第 3 页选择运控档位，第 6 页启动服务。同一时间只运行一种双目任务。未设置默认地图时，请先在第 7 页选用与现场一致的地图，再启动独立导航或 Agent + 导航。
+
+- 先站稳、清空场地并确认可独立急停。第 3 页切档会进入行走模式，松开摇杆并保持静止。选 AI 档后到第 6 页启动普通 Agent 或 Agent + 导航，语音服务就绪后可能执行动作。如有锁存，请先排除原因，再由操作员手动解除。独立导航先在第 3 页选导航档，回第 6 页启动独立导航，核对地图、朝向、定位和现场，点选目标并确认出发。停止服务前先接管、退出对应档位并停稳。保持本页前台。取消或中断后先接管、停稳并停止服务，再重新发起。
+- 第 7 页退出 AI 和导航档、停止其他相机任务，点“开始录制”并命名。等 VIO 稳定，在站稳、可独立制动时点“平地遥控”，手动走过目标区域并尽量形成回环。摇杆回中停稳，点“停止并建图”。录制过程中留意剩余空间。仅保存时点“只保存录像”，稍后在“地图管理”中点“从录像建图”。
+- 建图期间可离开网页，保持板卡通电。页面显示当前阶段、耗时和可获取的帧进度。取消或失败后可在“地图管理”从保留的录像重试。完成后预览并选用，再到第 6 页启动独立导航，等待稳定定位。Agent 导航还需要当前地图配套的地点表。地点编辑需 Agent + 导航已定位且已交还控制权。
+- 建图依赖支持 `offline_pgo_mapping_launch.py` 的 SDK 和 FFmpeg。可用 `web-navigation.json` 的 `mapping_sdk` 和 `mapping_models` 分别指定独立的 SDK 安装前缀和模型目录。录制与旧图沿用 `sdk`，离线计算和新图导航使用 `mapping_sdk`。场地和录像分别放在 `root/maps/` 和 `root/recordings/`。
+
 ## 6. 常见问题
 
 ### 6.1 模型缺失或校验失败

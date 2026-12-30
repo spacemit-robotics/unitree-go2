@@ -28,6 +28,33 @@
         <small id="camera-status">摄像头关闭</small>
       </section>
 
+      <section class="panel workspace" id="workspace" hidden>
+        <div id="site-top">
+          <b id="site-title">服务与导航</b>
+          <button id="zoom" type="button">全图</button>
+          <button id="closer" type="button">＋</button><button id="farther" type="button">－</button>
+        </div>
+        <div id="site-split">
+          <div id="left-eye"><span>等待左目图像</span><img alt="导航左目" hidden></div>
+          <div id="chart">
+            <div id="map-task" hidden role="status">
+              <div><b id="map-stage"></b><time id="map-time"></time></div>
+              <progress id="map-progress" aria-label="当前阶段进度"></progress>
+              <div id="map-count"></div>
+              <small id="map-help"></small>
+            </div>
+            <canvas id="site-map" aria-label="点选目标，拖动调整朝向"></canvas><span id="empty-map">等待点云</span></div>
+        </div>
+        <div id="site-info" role="status"></div>
+        <div id="site-actions">
+          <button data-job="walk">平地遥控</button>
+          <button data-job="abort" class="danger">取消建图</button>
+          <select id="target" aria-label="选择目的地"></select>
+          <button data-job="goal">开始导航</button>
+          <button data-job="cancel" class="danger">取消导航</button>
+          <button data-job="exit">收起</button>
+        </div>
+      </section>
       <section class="joystick-panel left">
         <div class="stickbox">
           <div id="move-stick" class="joystick" role="slider" aria-label="前后和横移摇杆"><i class="knob"></i></div>
@@ -63,6 +90,9 @@
         <button class="page-button" type="button" data-page="1">2</button>
         <button class="page-button" type="button" data-page="2">3</button>
         <button id="follow-page" class="page-button" type="button" data-page="3" hidden>4</button>
+        <button class="page-button" type="button" data-page="4" disabled>5</button>
+        <button class="page-button" type="button" data-page="5" title="服务与导航">6</button>
+        <button class="page-button" type="button" data-page="6" title="建图与地点">7</button>
       </nav>
 
       <section class="panel pages-panel">
@@ -88,10 +118,39 @@
                   title="人体深度无效时使用 UWB 距离，方向和避障仍由双目提供">UWB 加强关</button>
           <button id="follow-eis" type="button" aria-pressed="false" hidden>画面防抖</button>
         </div>
+        <div class="page" hidden></div>
+        <div class="page site-page" id="services">
+          <button data-job="agent">普通 Agent</button>
+          <button data-job="nav">独立导航</button>
+          <button data-job="both">Agent + 导航</button>
+          <button data-job="stop" class="danger">停止服务</button>
+          <button data-job="unlock">解除锁存</button>
+          <button data-job="screen">导航画面</button>
+        </div>
+        <div class="page site-page" id="mapping">
+          <button data-job="mapping">开始录制</button>
+          <button data-job="save">停止并建图</button>
+          <button data-job="preview">地图预览</button>
+          <button data-job="mark">标记地点</button>
+          <button data-job="places">地点管理</button>
+          <button data-job="maps">地图管理</button>
+        </div>
         <div id="page-status" class="page-status">第 1 页 · 键盘 Q/W/E/A/S/D 可控制移动</div>
       </section>
     </main>
 
+    <dialog id="map-name">
+      <form method="dialog">
+        <b>新建地图</b>
+        <input maxlength="32" placeholder="输入地图名称" aria-label="地图名称" autocomplete="off" required>
+        <small>关闭跟随和相机预览，退出 AI 和导航档。录制时请手动走遍目标区域。</small>
+        <div><button value="cancel" formnovalidate>返回</button><button value="record">开始录制</button></div>
+      </form>
+    </dialog>
+    <dialog id="site-dialog" aria-labelledby="list-title">
+      <div class="robots-heading"><b id="list-title"></b><button id="list-close">关闭</button></div>
+      <div id="site-list"></div>
+    </dialog>
     <dialog id="robots-dialog" aria-labelledby="robots-title">
       <div class="robots-heading"><b id="robots-title">机器狗列表</b><button id="robots-close" type="button">关闭</button></div>
       <div id="robots-list" class="robots-list"></div>

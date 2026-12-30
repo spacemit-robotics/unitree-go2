@@ -560,6 +560,7 @@
       robotsDialog.close();
       return;
     }
+    const cancellation = site.leave();
     switchingRobot = true;
     updateControls();
     stop();
@@ -581,6 +582,7 @@
         }
       } catch (_) { /* The previous controller also has its command watchdog. */ }
     }
+    await cancellation;
     disconnectControl();
     selectedRobot = robot;
     sending = false;
@@ -600,6 +602,7 @@
     pendingMode = null;
     document.querySelectorAll(".action-button").forEach((button) => button.classList.remove("selected"));
     switchingRobot = false;
+    site.restore();
     renderRobots();
     updateControls();
     robotsDialog.close();
@@ -827,7 +830,7 @@
     }
 
     element.addEventListener("pointerdown", (event) => {
-      if (!controlEnabled() || robotsDialog.open) return;
+      if (!controlEnabled() || document.querySelector("dialog[open]")) return;
       event.preventDefault();
       pointer = event.pointerId;
       element.setPointerCapture(pointer);
@@ -836,7 +839,7 @@
       update(event);
     });
     element.addEventListener("pointermove", (event) => {
-      if (!controlEnabled() || robotsDialog.open) return;
+      if (!controlEnabled() || document.querySelector("dialog[open]")) return;
       if (event.pointerId === pointer) update(event);
     });
     element.addEventListener("pointerup", release);
@@ -929,10 +932,13 @@
 
   document.querySelectorAll(".page-button").forEach((button) => {
     button.addEventListener("click", () => {
+      if (button.disabled) return;
       const page = Number(button.dataset.page);
       document.querySelectorAll(".page").forEach((item, index) => item.classList.toggle("active", index === page));
       document.querySelectorAll(".page-button").forEach((item) => item.classList.remove("selected"));
       button.classList.add("selected");
+      site.show(page);
+      checkStatus();
       $("#page-status").textContent = `第 ${page + 1} 页 · 键盘 Q/W/E/A/S/D 可控制移动`;
     });
   });
@@ -943,7 +949,7 @@
   bindJoystick($("#move-stick"), "move");
   bindJoystick($("#turn-stick"), "yaw");
   document.addEventListener("keydown", (event) => {
-    if (!controlEnabled() || robotsDialog.open) return;
+    if (!controlEnabled() || document.querySelector("dialog[open]")) return;
     if (!driveKeys.has(event.code) || event.ctrlKey || event.metaKey || event.altKey) return;
     event.preventDefault();
     heldKeys.add(event.code);
@@ -964,6 +970,419 @@
   });
   window.addEventListener("online", () => listRobots().then(checkStatus));
   window.addEventListener("pagehide", () => { stop(); closeVideo(); });
+
+  // Pages 6/7 are scoped to this board.
+  const site = (() => {
+    const box = $("#workspace"), app = $(".app"), note = $("#site-info");
+    const canvas = $("#site-map"), ctx = canvas.getContext("2d"), eye = $("#left-eye img");
+    const target = $("#target"), dialog = $("#site-dialog");
+    const button = name => document.querySelector('[data-job="' + name + '"]');
+    const root = location.protocol + "//" + location.hostname + ":8084";
+    const labels = {off:"服务已停止", agent:"普通 Agent", both:"Agent + 导航", nav:"独立导航", mapping:"正在录制", building:"离线建图"};
+    let page = 0, state, chosen, zoom = 1, center, map, imageKey, transform, cachedNames;
+    let polling = false, imaging = false, busy = false, expanded = false, lease = "", requestId = 0;
+    let until = 0, down, pendingFrame = false, unlocking = false;
+    const local = () => applicationVerified && localRobot && selectedRobot === localRobot && !switchingRobot;
+    const shown = () => page >= 5 && local() && !document.hidden;
+    const report = (text, ms = 3800) => {
+
+      until = Date.now() + ms;
+      note.textContent = text;
+    };
+    async function call(path, data, binary = false) {
+      // Only a cancellation bound to an existing local goal may finish after switching.
+      const cancelling = data?.action === "cancel" && !!data.lease;
+      if (!local() && !cancelling) throw Error("请直接打开目标机器狗的网页");
+      const session = robotGeneration;
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 3500);
+      try {
+        const response = await fetch(root + "/" + path, {
+          headers: data ? {"Content-Type":"application/json"} : {},
+          method: data ? "POST" : "GET", body: data ? JSON.stringify(data) : undefined,
+          signal:ctl.signal, cache:"no-store", credentials:"omit", keepalive:!!cancelling,
+        });
+        if (!response.ok) throw Error((await response.json()).error || "请求失败");
+        const result = binary ? await response.blob() : await response.json();
+        if (!cancelling && (session !== robotGeneration || !local())) {
+          if (data?.action === "goal" && result.lease) await cancelGoal(result.lease);
+          throw Error("设备已切换");
+        }
+        return result;
+      } finally { clearTimeout(timer); }
+    }
+    const post = (action,fields={}) => call("action",{action,...fields});
+    async function cancelGoal(token = lease) {
+      if (!token) return;
+      if (token === lease) lease = "";
+      try {
+        await post("cancel", {lease:token});
+      } catch (error) {
+        report("未确认取消，请核对原设备状态 · " + error.message);
+      }
+    }
+    function leave() {
+      const cancellation = cancelGoal();
+      chosen = null; down = null; expanded = false; requestId++;
+      box.hidden = true;
+      app.classList.remove("split","working");
+      if (dialog.open) dialog.close();
+      if ($("#map-name").open) $("#map-name").close("cancel");
+      if (eye.src) URL.revokeObjectURL(eye.src);
+      eye.removeAttribute("src"); eye.hidden = true;
+      return cancellation;
+    }
+    function restore() {
+      if (page < 5) return;
+      state = null; until = 0; cachedNames = null;
+      map?.close(); map = null; imageKey = null; transform = null;
+      target.replaceChildren();
+      if (local()) show(page);
+      layout(); draw();
+    }
+    function show(p) {
+      if (page >= 5 || p >= 5) stop();
+      leave(); page = p;
+      if (p < 5) return;
+      box.hidden = false; app.classList.add("working");
+      $("#site-title").textContent = p === 5 ? "服务与导航" : "建图与地点";
+      note.textContent = !local() ? "请直接打开目标机器狗的网页" : "连接中…";
+      refresh();
+    }
+    function taskPanel(s){
+      const rec=s.recording, task=rec || s.building, panel=$("#map-task");
+      panel.hidden=!task;
+      for(const id of ["zoom","closer","farther"])$("#"+id).hidden=!!task;
+      if(!task)return;
+      const bar=$("#map-progress"), count=task.count;
+      const seconds=task.elapsed, pad=v=>String(v).padStart(2,"0");
+      $("#map-time").textContent=pad(Math.floor(seconds/60))+":"+pad(seconds%60);
+      $("#map-stage").textContent=rec ? "● 录制中" : task.cancelling ? "取消中…" : task.stage;
+      bar.hidden=!!rec || !!task.cancelling;
+      if(count && count[1]>0){
+        bar.max=count[1];bar.value=count[0];
+      }else bar.removeAttribute("value");
+      const gib=n=>(n/1073741824).toFixed(1);
+      $("#map-count").textContent=rec ? Math.round(rec.size/1048576)+" MB · 剩余 "+gib(rec.free)+" GiB" :
+        count && count[1]>0 ? count.join(" / ")+" "+(task.unit||"帧")+" · "+Math.floor(100*count[0]/count[1])+"%" : "正在处理，请稍候";
+      $("#map-help").textContent=rec ? "手动走过目标区域，停稳后点「停止并建图」" :
+        "可离开页面，保持板卡通电。完成后到地图管理选用。";
+    }
+    function layout() {
+      const wide = expanded && state?.mode !== "mapping";
+      app.classList.toggle("split",wide);
+      button("exit").hidden = !wide;
+      const s=state || {}, mapping=s.mode==="mapping", visual=mapping || ["nav","both"].includes(s.mode);
+      $("#site-split").className = visual ? "" : "single map-only";
+      button("walk").hidden = !mapping;
+      button("walk").disabled = busy || s.busy || s.base!=="stand" || s.navigation || s.ai;
+      button("walk").textContent = s.base==="walk" ? "平地遥控中" : "平地遥控";
+      const building=s.mode==="building";
+      taskPanel(s);
+      button("mapping").textContent=mapping ? "录制中…" : "开始录制";
+      button("abort").classList.toggle("danger",building);
+      button("abort").hidden=!(mapping || building);
+      button("abort").textContent=building ? "取消建图" : "只保存录像";
+      button("abort").disabled=busy || s.busy || !!s.building?.cancelling || !!s.building?.finalizing;
+      button("save").textContent=building ? "建图中…" : "停止并建图";
+      const agentActive=["agent","both"].includes(s.mode);
+      button("unlock").textContent=unlocking ? "正在解除…" :
+        agentActive && s.agent?.latch?.latched===false ? "锁存已解除" : "解除锁存";
+      const aiSelected=s.ai && !s.navigation, navSelected=s.navigation && !s.ai;
+      const inGait=s.base==="walk";
+      for(const name of ["agent","both","nav"]){
+        const running=s.mode===name;
+        button(name).textContent=labels[name]+(running ? (s.busy?" · 处理中":" · 运行中") : "");
+      }
+      const ready=s.sites?.some(m=>m.key===s.site && m.ready);
+      const nav=s.mode==="nav" && page===5;
+      $("#empty-map").textContent=mapping || s.picture ? "等待点云" :
+        !state ? "连接中…" : s.sites.length ? "请在第 7 页选择可导航的地图" :
+        page===5 ? "暂无地图，可使用普通 Agent" : "暂无地图，点击「开始录制」采集第一张地图";
+      target.hidden=button("goal").hidden=button("cancel").hidden=!nav;
+      button("cancel").disabled=!s.armed;
+      button("goal").disabled=!navSelected || !inGait || !s.stable || !chosen || !!s.armed || s.busy || s.generation!==chosen?.generation;
+      button("goal").textContent="确认出发";
+      for(const name of ["agent","both","nav","mapping","stop","save","preview","mark","places","maps","unlock","screen"]){
+        const b=button(name);
+        b.classList.toggle("selected",s.mode===name);
+        b.disabled=!local() || !state || busy || s.busy ||
+          (["agent","both","nav","mapping"].includes(name) && s.mode!=="off") ||
+          (["agent","both"].includes(name) && !(aiSelected && inGait)) ||
+          (name==="nav" && !(navSelected && inGait)) ||
+          (name==="mapping" && (s.ai || s.navigation)) ||
+          (["nav","both","places"].includes(name) && !ready) ||
+          (name==="preview" && (!s.sites?.length || mapping || building)) ||
+          (name==="screen" && !s.picture && !visual) ||
+          (name==="save" && !mapping) || (name==="stop" && ["off","mapping","building"].includes(s.mode)) ||
+          (name==="unlock" && (unlocking || !agentActive || !s.agent?.latch?.latched)) || (name==="screen" && mapping) ||
+          (name==="mark" && !(s.mode==="both" && s.stable));
+      }
+    }
+    function draw(){
+      const width=canvas.clientWidth, height=canvas.clientHeight;
+      if(!width || !height)return;
+      const d=Math.min(devicePixelRatio||1,2);
+      canvas.width=width*d;canvas.height=height*d;ctx.scale(d,d);
+      $("#empty-map").hidden=!!map;
+      if(!map || !transform)return;
+      const [l,t,r,w,h]=transform;
+      const scale=Math.min(width/w,height/h)*zoom;
+      const [cx,cy]=center || [l+r*w/2,t-r*h/2];
+      const at=([x,y])=>[width/2+(x-cx)*scale/r,height/2+(cy-y)*scale/r];
+      canvas.world=(x,y)=>[cx+(x-width/2)*r/scale,cy-(y-height/2)*r/scale];
+      ctx.drawImage(map,...at([l,t]),w*scale,h*scale);
+      function dot(p,color,radius){
+        const [x,y]=at(p);
+        ctx.fillStyle=color;ctx.strokeStyle="#06232b";ctx.lineWidth=1.4;
+        ctx.beginPath();ctx.arc(x,y,radius,0,2*Math.PI);ctx.fill();ctx.stroke();
+        if(p.length>2){ctx.strokeStyle=color;ctx.lineWidth=2.5;ctx.beginPath();ctx.moveTo(x,y);
+          ctx.lineTo(x+14*Math.cos(p[2]),y-14*Math.sin(p[2]));ctx.stroke();}
+      }
+      const s=state;if(!s)return;
+      const mapping=s.mode==="mapping";
+      const line=mapping ? s.trail : s.route;
+      if(line.length>1){
+        ctx.beginPath();line.forEach((p,i)=>i?ctx.lineTo(...at(p)):ctx.moveTo(...at(p)));
+        ctx.strokeStyle="#0d2730";ctx.lineWidth=5;ctx.stroke();ctx.strokeStyle="#6dffe0";ctx.lineWidth=2.4;ctx.stroke();
+      }
+      for(const p of s.places)dot([p.x,p.y],"#ffffff",3);
+      if(mapping && line.length)dot(line.at(-1),"#48ecda",5);
+      if(s.position&&!mapping)dot(s.position,s.stable?"#48ecda":"#ffb65a",5);
+      if(chosen)dot(chosen.xyz,"#ffb044",6);
+    }
+    const updateGoal = p => {
+      chosen = p ? {xyz:p,generation:state.generation,site:state.site} : null;
+      if(p)report("目标 ("+p[0].toFixed(2)+", "+p[1].toFixed(2)+") · 请核对实际位置与方向");
+      draw();layout();
+    };
+    canvas.onpointerdown=e=>{
+      if(!state || !map || !transform || !canvas.world || !e.isPrimary)return;
+      canvas.setPointerCapture(e.pointerId);
+      down=[e.offsetX,e.offsetY,...canvas.world(e.offsetX,e.offsetY),...canvas.world(canvas.clientWidth/2,canvas.clientHeight/2)];
+    };
+    canvas.onpointermove=e=>{
+      if(!down || !e.isPrimary || !state || !transform)return;
+      const dx=e.offsetX-down[0],dy=e.offsetY-down[1];
+      if(zoom>1 || state.mode!=="nav"){
+        const a=canvas.world(0,0),b=canvas.world(dx,dy);
+        center=[down[4]+a[0]-b[0],down[5]+a[1]-b[1]]; draw();
+      }
+    };
+    canvas.onpointercancel=()=>{down=null;};
+    canvas.onpointerup=e=>{
+      if(!down || !e.isPrimary || !state || !transform)return;
+      const [x,y,gx,gy]=down;down=null;
+      const distance=Math.hypot(e.offsetX-x,e.offsetY-y);
+      if(state.mode!=="nav" || page!==5 || state.armed || (zoom>1 && distance>5))return;
+      if(!state.stable)return report("等待连续定位与 VIO 稳定，暂不接受目标");
+      target.value="";
+      updateGoal([gx,gy,distance>6?Math.atan2(y-e.offsetY,e.offsetX-x):state.position[2]]);
+    };
+    target.onchange=()=>{
+      const p=state.places[target.value];
+      updateGoal(p ? [p.x,p.y,p.yaw] : null);
+    };
+    $("#closer").onclick=()=>{zoom=Math.min(12,zoom*1.45);draw();};
+    $("#farther").onclick=()=>{zoom=Math.max(1,zoom/1.45);draw();};
+    $("#zoom").onclick=()=>{zoom=1;center=null;draw();};
+    new ResizeObserver(draw).observe(canvas);
+    async function cloud(s){
+      const id=[s.mode,s.preview,s.revision].join(":");
+      if(!s.picture){map?.close();map=null;imageKey="";transform=null;draw();return;}
+      if(imageKey===id || imaging)return;
+      imaging=true;
+      try{
+        const current=requestId;
+        const next=await createImageBitmap(await call("cloud",null,true));
+        if(current!==requestId || s.mode!==state?.mode){next.close();return;}
+        map?.close();map=next;transform=s.picture;imageKey=id;draw();
+      }catch(e){report(e.message);}finally{imaging=false;}
+    }
+    async function frame(){
+      if(!shown() || pendingFrame || !["nav","both","mapping"].includes(state?.mode))return;
+      pendingFrame=true;
+      const current=requestId;
+      try{
+        const data=await call("frame",null,true);
+        if(shown() && current===requestId){
+          if(eye.src)URL.revokeObjectURL(eye.src);
+          eye.src=URL.createObjectURL(data);eye.hidden=false;
+        }
+      }catch{eye.hidden=true;}finally{pendingFrame=false;}
+    }
+    function serviceHint(s){
+      if(s.busy || s.message.includes("失败") || s.reason)return s.reason || s.message;
+      if(s.mode==="mapping" || s.mode==="building" || /建图完成|录制中断|录制结束|已取消建图|已选择导航地图/.test(s.message))return s.message;
+      if(page===6 && s.mode==="off")return s.ai || s.navigation ?
+        "建图前请先接管，退出 AI 和导航档并停稳" : "建图无需已有地图";
+      if(s.mode==="off"){
+        if(!s.ai && !s.navigation)return "先在第 3 页选 AI 或导航档，再回第 6 页启动服务";
+        if(s.base!=="walk")return "请等待档位生效";
+        if(s.navigation)return s.site ? "导航档已选，可启动独立导航" : "请先在第 7 页选用可导航的地图";
+        return "AI 档已选，启动后语音可触发动作";
+      }
+      if(s.mode==="nav")return s.navigation ?
+        (s.stable?"核对现场后选点，确认出发":"等待稳定定位") : "导航服务运行中，控制已退出";
+      if(s.agent?.latch?.latched)return "锁存中，排除原因并确认可独立制动后再解锁";
+      if(s.agent?.motion_ready)return "语音控制已就绪";
+      return s.ai ? "正在检查 Agent 控制权和状态" : "服务已运行，请在第 3 页选 AI 档，无需重新启动";
+    }
+    async function refresh(){
+      if(!shown() || polling){if(!box.hidden)layout();return;}
+      const current=requestId;polling=true;
+      try{
+        const s=await call("status");if(!shown() || current!==requestId)return;
+        if(state?.mode!==s.mode || s.preview!==state?.preview){
+          center=null;zoom=1;chosen=null;imageKey=null;map?.close();map=null;transform=null;eye.hidden=true;
+          if(s.mode==="nav" && page===5)expanded=true;
+          if(s.mode==="off")expanded=false;
+        }
+        state=s;
+        if(chosen && (!s.navigation || s.ai || !s.stable || chosen.generation!==s.generation || chosen.site!==s.site)){
+          chosen=null;target.value="";
+        }
+        const names=JSON.stringify(s.places);
+        if(names!==cachedNames){
+          cachedNames=names;target.replaceChildren(new Option("地图选点",""));
+          s.places.forEach((p,i)=>target.add(new Option(p.name,i)));
+        }
+        const gear=s.ai?" · AI 档":s.navigation?" · 导航档":"";
+        const lock=s.agent?.latch?.latched?" · 锁存中":"";
+        const siteName=s.sites.find(m=>m.key===s.preview)?.name || "";
+        $("#site-title").textContent=labels[s.mode]+gear+lock+(s.recording || s.building ? " · "+(s.recording || s.building).name : siteName ? " · "+siteName : "");
+        const currentInfo=s.mode==="mapping" ? s.tracking+" · "+s.frames+" 帧 · "+s.distance+" m" :
+          ["nav","both"].includes(s.mode)?[s.localization,s.tracking,s.stable?"定位稳定":"请勿出发",s.progress].filter(Boolean).join(" · "):"";
+        if(Date.now()>until)note.textContent=[currentInfo,serviceHint(s)].filter(Boolean).join(" ｜ ");
+        note.classList.toggle("warn",s.message.includes("失败") || !!s.reason);
+        layout();draw();cloud(s);
+      }catch(e){
+        state=null;down=null;chosen=null;eye.hidden=true;
+        layout();report(e.message);
+      }finally{polling=false;}
+    }
+    async function action(name,fields={}){
+      if(busy || !shown() || !state)return;
+      const s=state;
+      if(name==="screen" || name==="exit"){
+        stop();expanded=name==="screen";layout();return;
+      }
+      if(name==="places" || name==="maps" || (name==="preview" && !fields.key)){
+        if(s.mode!=="off" && name==="preview"){report("上方显示当前地图，切换预览请先停止服务");return;}
+        list(name);return;
+      }
+      if(name==="cancel")return cancelGoal();
+      if(!controlEnabled())throw Error("请先确认本机网页已连接并持有遥控权");
+      if(s.busy)throw Error("请等待上一项操作结束");
+      if(["agent","nav","both","mapping","unlock","goal","walk"].includes(name) && (heldKeys.size || axes.some(v=>v!==0)))throw Error("请先松开摇杆和方向键");
+      if(name==="mapping" && !fields.name){
+        const d=$("#map-name"), input=d.querySelector("input");
+        input.value=""; d.returnValue="";
+        d.onclose=()=>{
+          if(d.returnValue==="record" && input.value.trim())run("mapping",{name:input.value.trim()});
+        };
+        d.showModal();input.focus();return;
+      }
+      if(["rename","mark"].includes(name)){
+        fields.name=prompt(name==="mark"?"在当前位置标记地点":"地图名称");
+        if(!fields.name)return;
+      }
+      if(name==="remove" && !confirm("删除当前地图的「"+fields.name+"」地点？"))return;
+      if(name==="abort" && !confirm(s.mode==="building"?"取消本次建图？录像会保留，可稍后重试。":"已停稳，结束录制并保留录像，稍后再建图？"))return;
+      if(name==="save" && !confirm("已停稳？将结束录制并在后台生成导航地图。"))return;
+      if(name==="unlock"){
+        if(unlocking || page!==5 || !["agent","both"].includes(s.mode) || !s.agent?.latch?.latched)return;
+        if(s.navigation || !!s.agent.owned!==!!s.ai)throw Error("请先退出导航档并等控制权稳定");
+        if(!s.agent.ready || !s.agent.stopped || s.agent.active_actions?.length)throw Error("请等 Agent 就绪并停稳后再解除锁存");
+        // The operator's explicit button press requests only an unlatch. The body
+        // service still checks health and motion before accepting it.
+        fields.confirmed=true;
+        unlocking=true;
+      }
+      if(name==="walk"){
+        if(s.base!=="stand" || s.ai || s.navigation)throw Error("请先手动站稳并退出其他档位");
+        if(!confirm("确认已站稳、场地清空且能独立急停？进入平地行走，使用原摇杆手动建图。"))return;
+        stop();document.querySelector('[data-mode="walk"]').click();
+        return;
+      }
+      if(name==="goal"){
+        if(!chosen || !s.stable || s.generation!==chosen.generation || !s.position)throw Error("先核对位置并重新选点");
+        if(!s.navigation || s.ai || s.base!=="walk")throw Error("请先在第 3 页选导航档并重新核对位置");
+        if(!confirm("实机将移动至 ("+chosen.xyz[0].toFixed(2)+", "+chosen.xyz[1].toFixed(2)+")。请确认地图与现场一致、路径清空、有人可独立急停。"))return;
+        fields={goal:chosen.xyz,site:chosen.site,generation:chosen.generation,confirmed:true};
+      }
+      busy=true;layout();report(name==="unlock"?"正在解除 Agent 锁存…":"请求已提交…",600);
+      try{
+        const request=requestId;
+        const result=await post(name,fields);
+        if(name==="unlock"){
+          // POST acknowledges queuing. Only a fresh status can confirm success.
+          const seq=requestId;
+          for(let i=0;i<12;i++){
+            if(seq!==requestId || !shown())return;
+            await new Promise(resolve=>setTimeout(resolve,200));
+            const fresh=await call("status");
+            if(seq!==requestId || !shown())return;
+            if(fresh.busy)continue;
+            state=fresh;
+            if(fresh.agent?.latch?.latched===false)report(fresh.ai?"Agent 锁存已解除，请核对语音控制状态":"锁存已解除，请在第 3 页选 AI 档");
+            else report(fresh.message?.includes("失败") ? fresh.message : "未解除锁存，请核对 Agent 状态");
+            return;
+          }
+          report("未确认解除结果，请查看锁存状态");
+        }
+        if(result.lease){
+          if(!shown() || page!==5 || request!==requestId)await cancelGoal(result.lease);
+          else lease=result.lease;
+        }
+        if(name==="preview"){expanded=true;layout();}
+      }finally{unlocking=false;busy=false;layout();refresh();}
+    }
+    function run(...args){action(...args).catch(e=>report(e.message));}
+    function list(name){
+      const places=name==="places";
+      $("#list-title").textContent=places?"地点管理 · 在 Agent + 导航中编辑":name==="preview"?"地图预览":"地图管理 · 停止服务后可编辑";
+      const container=$("#site-list");container.replaceChildren();
+      const entries=places?state.places:name==="preview"?state.sites.filter(m=>!m.recording):state.sites;
+      if(!entries.length)container.textContent=places?"本地图暂无标记":"暂无地图，请先开始建图";
+      for(const item of entries){
+        const row=document.createElement("div"),txt=document.createElement("span"),sub=document.createElement("small");
+        txt.textContent=item.name;
+        sub.textContent=places ? item.x.toFixed(2)+", "+item.y.toFixed(2) :
+          (state.site===item.key?"当前 · ":"")+item.status+(item.poses?" · "+item.poses+" 位姿":"");
+        txt.append(sub);row.append(txt);
+        function add(text,cmd,enabled){
+          const b=document.createElement("button");b.type="button";b.textContent=text;b.disabled=!enabled;
+          b.onclick=()=>{dialog.close();run(cmd,places?{name:item.name}:{key:item.key});};row.append(b);
+        }
+        if(places)add("删除","remove",state.mode==="both" && state.stable);
+        else if(item.recording)add("从录像建图","retry",!!item.retry && state.mode==="off");
+        else if(name==="preview")add("查看","preview",state.mode==="off");
+        else{
+          add("选用","select",state.mode==="off"&&item.ready);
+          add("改名","rename",state.mode==="off");
+        }
+        container.append(row);
+      }
+      dialog.showModal();
+    }
+    $("#list-close").onclick=()=>dialog.close();
+    document.querySelectorAll("[data-job]").forEach(b=>b.onclick=()=>run(b.dataset.job));
+    document.addEventListener("visibilitychange",()=>{
+      if(document.hidden)cancelGoal();
+    });
+    let beating=false;
+    window.setInterval(async()=>{
+      if(!lease || !shown() || page!==5 || !controlEnabled() || beating)return;
+      beating=true;
+      const token = lease;
+      try { await post("heartbeat",{lease:token}); }
+      catch { if (token === lease) lease = ""; }
+      finally { beating=false; }
+    },200);
+    window.setInterval(refresh,600);window.setInterval(frame,250);
+    layout();
+    return {show,leave,restore};
+  })();
 
   showAxes();
   updateControls();
