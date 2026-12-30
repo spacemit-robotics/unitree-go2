@@ -5,6 +5,7 @@
 (() => {
   "use strict";
 
+  const ENABLE_NETWORK_SWITCH = false;
   const applicationId = "unitree-go2-sdk";
   let applicationVerified = false;
   const conservativeLimits = [0.35, 0.25, 0.50];
@@ -498,7 +499,113 @@
     lightToggle.disabled = !robotOnline || switchingRobot;
   }
 
+  const networkSwitch = (() => {
+    const local = () => applicationVerified && localRobot && selectedRobot === localRobot && !switchingRobot;
+    async function networkRequest(data) {
+      if (!local()) throw Error("请直接打开目标机器狗的网页");
+      const session = robotGeneration;
+      const {ok, payload} = await request("/api/network", {
+        method: data ? "POST" : "GET", cache: "no-store",
+        headers: {"Content-Type": "application/json", "X-Go2-Robot": localRobot},
+        body: data ? JSON.stringify(data) : undefined,
+      }, 3500);
+      if (session !== robotGeneration || !local()) throw Error("设备已切换");
+      if (!ok) throw Error(payload.error || "网络请求失败");
+      return payload;
+    }
+    const networkButton = $("#network-toggle"), networkDialog = $("#network-dialog");
+    const networkText = $("#network-detail"), confirmNetwork = $("#network-confirm");
+    const networkTitle = $("#network-title"), dismissNetwork = $("#network-dismiss");
+    let networkReadAt = -Infinity, networkInfo, networkSending = false, networkReading = false;
+
+    function updateNetwork() {
+      if (!ENABLE_NETWORK_SWITCH) return;
+      if (!local()) {
+        networkButton.textContent = "切换网络";
+        return;
+      }
+      if (!networkInfo && performance.now() - networkReadAt > 8000) readNetwork();
+      if (!networkInfo || networkInfo.robot !== localRobot) return;
+      networkButton.textContent = networkInfo.message === "切换中" ? "切换中…" :
+        networkInfo.target === "ap" ? "切到热点" : "切到 Wi-Fi";
+      const self = robots.find(item => item.robot === localRobot);
+      if (self) Object.assign(self, {network_mode:networkInfo.mode, ssid:networkInfo.ssid});
+    }
+
+    async function readNetwork() {
+      if (!ENABLE_NETWORK_SWITCH || !local() || networkReading || networkSending) return;
+      networkReading = true;
+      networkReadAt = performance.now();
+      try {
+        const info = await networkRequest();
+        if (local() && info.robot === localRobot) {
+          networkInfo = info;
+          updateNetwork();
+        }
+      } catch (_) { /* Show connection errors when the user opens the dialog. */ }
+      finally { networkReading = false; }
+    }
+
+    async function openNetworkDialog() {
+      if (networkSending || networkDialog.open) return;
+      networkTitle.textContent = "切换网络";
+      networkText.textContent = "正在读取当前网络…";
+      dismissNetwork.textContent = "取消";
+      confirmNetwork.hidden = true;
+      networkDialog.showModal();
+      const session = robotGeneration;
+      try {
+        const info = await networkRequest();
+        if (!networkDialog.open || session !== robotGeneration) return;
+        if (!local() || info.robot !== localRobot) throw Error("请直接打开目标机器狗的网页");
+        networkInfo = info;
+        updateNetwork();
+        if (info.message === "切换中") throw Error("网络正在切换，请稍后重新连接。");
+        networkTitle.textContent = info.target === "ap" ? "切换到热点模式？" : "切换到 Wi-Fi 模式？";
+        const label = info.target === "ap" ? "热点" : " Wi-Fi ";
+        const notice = "请手动连接" + label + "「" + info.name + "」后打开";
+        const url = "http://" + info.host + ":8082/";
+        networkText.textContent = "将断开「" + info.ssid + "」。\n" + notice + "\n" + url;
+        confirmNetwork.hidden = false;
+        confirmNetwork.onclick = async () => {
+          if (networkSending || session !== robotGeneration || !local()) return;
+          networkSending = true;
+          dismissNetwork.textContent = "关闭";
+          confirmNetwork.hidden = true;
+          networkText.textContent = "正在提交切换请求…";
+          try {
+            await networkRequest({robot:info.robot,target:info.target,name:info.name,confirmed:true});
+            networkInfo.message = "切换中";
+            networkButton.textContent = "切换中…";
+            networkTitle.textContent = "正在切换网络";
+            networkText.textContent = notice + "\n" + url + "\n若切换失败，请重新连接原网络。";
+            setTimeout(readNetwork, 4500);
+          } catch (err) {
+            networkTitle.textContent = "未收到切换确认";
+            networkText.textContent = err.message;
+          } finally {
+            dismissNetwork.textContent = "关闭";
+            networkSending = false;
+          }
+        };
+      } catch (err) {
+        networkText.textContent = err.message;
+        dismissNetwork.textContent = "关闭";
+      }
+    }
+    if (ENABLE_NETWORK_SWITCH) {
+      networkButton.hidden = false;
+      networkButton.addEventListener("click", openNetworkDialog);
+      dismissNetwork.onclick = () => networkDialog.close();
+      networkDialog.addEventListener("close", () => { confirmNetwork.onclick = null; });
+      window.setInterval(() => { if (!document.hidden && local()) readNetwork(); }, 30000);
+    }
+
+    return {updateNetwork};
+  })();
+
   function renderRobots() {
+    networkSwitch.updateNetwork();
     const currentIds = new Set(robots.map((robot) => robot.robot));
     robotsList.querySelectorAll("[data-robot]").forEach((button) => {
       if (!currentIds.has(button.dataset.robot)) button.remove();
@@ -827,7 +934,7 @@
     }
 
     element.addEventListener("pointerdown", (event) => {
-      if (!controlEnabled() || robotsDialog.open) return;
+      if (!controlEnabled() || document.querySelector("dialog[open]")) return;
       event.preventDefault();
       pointer = event.pointerId;
       element.setPointerCapture(pointer);
@@ -836,7 +943,7 @@
       update(event);
     });
     element.addEventListener("pointermove", (event) => {
-      if (!controlEnabled() || robotsDialog.open) return;
+      if (!controlEnabled() || document.querySelector("dialog[open]")) return;
       if (event.pointerId === pointer) update(event);
     });
     element.addEventListener("pointerup", release);
@@ -943,7 +1050,7 @@
   bindJoystick($("#move-stick"), "move");
   bindJoystick($("#turn-stick"), "yaw");
   document.addEventListener("keydown", (event) => {
-    if (!controlEnabled() || robotsDialog.open) return;
+    if (!controlEnabled() || document.querySelector("dialog[open]")) return;
     if (!driveKeys.has(event.code) || event.ctrlKey || event.metaKey || event.altKey) return;
     event.preventDefault();
     heldKeys.add(event.code);

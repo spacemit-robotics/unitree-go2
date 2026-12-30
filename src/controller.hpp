@@ -92,6 +92,7 @@ class Controller final {
     void complete_policy(const PolicyRequest&, const Action&, TimePoint now);
     void fail_policy(const PolicyRequest&, const std::string& reason);
     ControllerStatus status() const;
+    bool settled(const RobotState&, TimePoint) const;
     private:
     enum class Health { kFresh, kStale, kTooHot, kPositionOutOfRange, kUnsafe };
     Health motor_health(const RobotState&, TimePoint, std::string&,

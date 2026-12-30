@@ -26,6 +26,8 @@
 #include "unitree_go2/srv/calibration.hpp"
 
 namespace go2 {
+void configure_executor_thread();
+
 class Node final : public rclcpp::Node {
     public:
     Node();

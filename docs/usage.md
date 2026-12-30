@@ -520,6 +520,10 @@ python3 test/person_follow_replay.py \
 
 ### 5.2 热点连接
 
+网页切换按钮默认隐藏。需要时将 `clients/web/app.js` 中的 `ENABLE_NETWORK_SWITCH` 改为 `true`，重新安装网页并刷新。切回网页控制，结束跟随并停止相关服务，保持被动休眠、站稳或蹲稳，点“打开摄像头”右侧的“切到热点”或“切到 Wi-Fi”。核对目标网络后点“确认切换”。取消不会切换。确认后连接会中断，请手动连接提示的网络并重新打开网页。切换成功会保存为下次启动模式，运控保持运行。目标网络不可用时会尝试恢复原连接。
+
+此按钮复用 NetworkManager 已保存的 `go2-sdk-ap-<robot.id>` 热点与 `robot.wifi_connection` 指定的 Wi-Fi。请先在板上配置好两项。切换前请退出 AI 和导航档。切回 Wi-Fi 后使用弹窗里的本机专属地址。多台机器狗共用的 `go2-sdk.local` 仍用于设备发现，可能指向另一台机器狗。
+
 先停止当前 Go2 程序，再通过 systemd 临时服务以热点模式启动，切换网络时 SSH 断开也能继续运行：
 
 ```bash
@@ -571,7 +575,7 @@ systemctl enable --now go2.service
 
 使用标准接线的 K3 CoM260 定制底板可选用下列一个配置。停止服务后，将 `config/systemd/` 中与 `robot.board_profile` 一致的文件安装为 `/etc/systemd/system/go2.service.d/affinity.conf`。USB 方案保持默认设置。
 
-两套配置都保留 `CPUAffinity=3` 和 `AllowedCPUs=3`，将运控、行走策略推理、电机通信、SBUS 和网页服务限制在 CPU3。相关设备中断也绑定到 CPU3。
+两套配置都使用 `CPUAffinity=3` 和 `AllowedCPUs=3 6-7`。实时运控、电机、IMU 采集和 SBUS 保留在 CPU3。三个 ROS 2 执行线程及其行走策略回调与网页共享 CPU6、7。通过 `GO2_EXECUTOR_CPU` 和 `GO2_WEB_CPUS` 分别指定执行器与网页的核号列表。
 
 | 配置文件 | 电机通信方式 | 实时轮转优先级 |
 | --- | --- | --- |
@@ -587,7 +591,7 @@ systemctl enable --now go2.service
 Environment=GO2_PERSON_FOLLOW=false
 ```
 
-若服务已经运行，先让机器狗蹲下，执行 `systemctl stop go2.service`。保存配置后执行 `systemctl daemon-reload`，摆好 Pose A，再执行 `systemctl start go2.service`。执行 `systemctl show go2.service go2-person-follow.scope -p Id -p AllowedCPUs`，检查主服务是否使用 CPU3，跟随 scope 是否允许 CPU0–2、4–5、8–11。
+若服务已经运行，先让机器狗蹲下，执行 `systemctl stop go2.service`。保存配置后执行 `systemctl daemon-reload`，摆好 Pose A，再执行 `systemctl start go2.service`。执行 `systemctl show go2.service go2-person-follow.scope -p Id -p AllowedCPUs`，检查主服务是否允许 CPU3、6、7。跟随 scope 默认允许 CPU0–2、4–5、8–11。
 
 ### 5.4 通过串口更换 Wi-Fi
 

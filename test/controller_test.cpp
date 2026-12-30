@@ -25,6 +25,23 @@ void terrain(go2::Controller &c) {
 int main() {
     using go2::Mode;
     {
+        go2::Controller controller(test_controller_config());
+        auto state = fresh(1);
+        assert(controller.settled(state, at(1)));
+        assert(!controller.settled(state, at(2)));
+        state.motors.joints.back().feedback.velocity_rad_s = 1.F;
+        assert(!controller.settled(state, at(1)));
+        state = fresh(1);
+        state.imu.angular_velocity[1] = .5F;
+        assert(!controller.settled(state, at(1)));
+        assert(controller.set_mode(Mode::kStand, fresh(1), at(1)).accepted);
+        assert(!controller.settled(fresh(1.1), at(1.1)));
+        controller.tick(fresh(2), at(2));
+        assert(controller.settled(fresh(2), at(2)));
+        assert(controller.set_mode(Mode::kWalk, fresh(2), at(2)).accepted);
+        assert(!controller.settled(fresh(2), at(2)));
+    }
+    {
         const auto tilted_state = [](double time, float roll, float pitch) {
             auto state = fresh(time);
             constexpr float radians = 3.14159265358979323846F / 180.F;

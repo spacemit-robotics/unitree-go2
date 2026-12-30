@@ -424,6 +424,7 @@ class Go2WebNode(Node):
             "status_light": "",
             "light_fault": "",
             "control_source": "web",
+            "calibration_active": False,
             "sbus_connected": False,
             "sbus_slot": 0,
             "person_follow_available": False,
@@ -432,6 +433,7 @@ class Go2WebNode(Node):
             "person_follow_navigation_busy": False,
         }
         self._last_mode: str | None = None
+        self._settled_since = None
         self._status_received_at = 0.0
         self._last_result: dict[str, Any] = {"accepted": None, "message": ""}
         self._navigation_enabled = False
@@ -552,7 +554,12 @@ class Go2WebNode(Node):
                 self._velocity, self._velocity_at = (0.0, 0.0, 0.0), 0.0
             self._navigation_enabled = navigation
             self._ai_agent_enabled = ai_agent
-            self._status_received_at = time.monotonic()
+            now = time.monotonic()
+            if state.get("settled") is not True or state["control_source"] != "web":
+                self._settled_since = None
+            elif self._settled_since is None or now - self._status_received_at > 0.5:
+                self._settled_since = now
+            self._status_received_at = now
 
     def follow_status(self, message: String) -> None:
         try:
@@ -750,6 +757,9 @@ class Go2WebNode(Node):
                 "application": APPLICATION_ID,
                 "robot": self.robot,
                 "network_mode": self.network.mode,
+                "network_switching": self.network.switch_lock.locked(),
+                "settled": self._settled_since is not None and self._status_received_at - self._settled_since >= 0.5
+                and time.monotonic() - self._status_received_at <= 0.5,
                 "connected": ready,
                 "service_available": ready,
                 "axes": list(velocity),
@@ -878,10 +888,32 @@ class Go2WebNode(Node):
                     connection.close()
                 return None
 
+            def network_request(self) -> None:
+                if (self.headers.get("X-Go2-Robot") != node.robot
+                        or self.headers.get("X-Go2-Application") != APPLICATION_ID):
+                    self.send_json(409, {"error": "请直接打开目标机器狗的网页"})
+                    return
+                try:
+                    if self.command == "GET":
+                        self.send_json(200, node.network.switch_info())
+                        return
+                    if (self.headers.get("Origin") != "http://" + self.headers.get("Host", "")
+                            or self.headers.get_content_type() != "application/json"):
+                        self.send_json(403, {"error": "仅接受本机控制台"})
+                        return
+                    node.network.switch(self.body(), node.status)
+                    self.send_json(202, {"ok": True})
+                except ValueError as exc:
+                    self.send_json(400, {"error": str(exc)})
+                except (OSError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+                    self.send_json(503, {"error": "请检查本机网络配置"})
+
             def do_GET(self) -> None:  # noqa: N802
                 path = self.robot_route()
                 if path is None:
                     return
+                if path == "/api/network":
+                    return self.network_request()
                 if path == "/api/robots":
                     self.send_json(200, {"application": APPLICATION_ID, "local_robot": node.robot,
                                          "robots": node.network.devices()})
@@ -920,6 +952,8 @@ class Go2WebNode(Node):
                     if path != "/api/camera/toggle" and not node.controller_ready():
                         self.send_json(503, {"error": "robot controller is not running"})
                         return
+                    if path == "/api/network":
+                        return self.network_request()
                     payload = self.body()
                     if path == "/api/follow/uwb":
                         if (node.uwb_pub is None or not isinstance(payload, dict)

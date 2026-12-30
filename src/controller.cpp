@@ -1256,6 +1256,29 @@ void Controller::fail_policy(const PolicyRequest &request, const std::string &re
     }
 }
 
+bool Controller::settled(const RobotState &s, TimePoint now) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (protective_ || pending_mode_ || passive_after_exit_ || stale_hold_ || pose_a_recovery_ ||
+        s.motors.startup_pose_invalid || !imu_fresh(s.imu, now))
+        return false;
+    if (mode_ != Mode::kPassive && mode_ != Mode::kStand && mode_ != Mode::kCrouch)
+        return false;
+    const double elapsed = seconds(now - transition_at_);
+    if ((mode_ == Mode::kStand && elapsed < config_.stand_duration) ||
+        (mode_ == Mode::kCrouch && elapsed < config_.crouch_pose_duration))
+        return false;
+    std::string reason;
+    if (motor_health(s, now, reason) != Health::kFresh)
+        return false;
+    float angular_speed_sq = 0.F;
+    for (float v : s.imu.angular_velocity)
+        angular_speed_sq += v * v;
+    // Require low body and joint rates even in passive mode (external motion).
+    return angular_speed_sq < .01F &&
+        std::all_of(s.motors.joints.begin(), s.motors.joints.end(),
+            [](const auto &j) { return std::fabs(j.feedback.velocity_rad_s) < .2F; });
+}
+
 ControllerStatus Controller::status() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return {mode_, protective_, reason_, rollover_step_, rollover_step_running_, kRolloverSegmentCount};
