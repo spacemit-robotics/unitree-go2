@@ -12,7 +12,7 @@
 
 namespace go2 {
 using Action = Joints;
-enum class VelocitySource { kManual, kPersonFollow };
+enum class VelocitySource { kManual, kPersonFollow, kNavigation, kAiAgent };
 struct VelocityCommand { float vx{0}, vy{0}, yaw{0}; };
 
 constexpr Joints kCrouchPose{0, 1.36F, -2.65F, 0, 1.36F, -2.65F,
@@ -48,8 +48,7 @@ struct ControllerConfig {
     double imu_soft_timeout{.22}, imu_hard_timeout{.30}, command_timeout{.30};
     bool walking_tilt_protection{false};
     double stand_duration{1}, crouch_pose_duration{1}, crouch_duration{1};
-    // Shared policy-side slew applies to web, terminal, SBUS, navigation and AI.
-    // Moving modes use a bounded velocity ramp.
+    // Apply the policy ramp to manual and follow commands. Navigation and AI shape their own commands.
     double move_linear_acceleration{4.0}, move_yaw_acceleration{8.0};
     double move_linear_deceleration{6.0}, move_yaw_deceleration{10.0};
     int maximum_temperature{77};

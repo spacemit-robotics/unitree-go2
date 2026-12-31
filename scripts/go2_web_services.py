@@ -190,6 +190,8 @@ class Bridge(Node):
         sub(String, "/vio/tracking_mode", self.tracking)
         sub(String, "/navigation/global_route_status", self.result, last)
         sub(Route, "/navigation/global_path", self.path, last)
+        sub(Route, "/navigation/initial_path", self.planner_path, last)
+        sub(Odometry, "/planning/body_odom", self.planner_pose)
         sub(Odometry, "/navigation/map_odom", self.odom)
         sub(Odometry, "/vio/pose/image", self.vio)
         sub(PointCloud2, "/esdf/colored_pointcloud", self.cloud)
@@ -216,7 +218,7 @@ class Bridge(Node):
 
     def reset(self):
         self.armed = False
-        self.lease = ""
+        self.goal_id = ""
         self.reason = ""
         self.loc_state = "等待定位"
         self.generation = ""
@@ -225,6 +227,10 @@ class Bridge(Node):
         self.pos = None
         self.route = []
         self.report = {}
+        self.clear_since = None
+        self.clear_stamp = 0
+        self.empty_path = False
+        self.cleared_id = None
         self.trail = []
         self.surface = None
         self.surface_id = 0
@@ -232,7 +238,6 @@ class Bridge(Node):
         self.distance = 0.0
         self.vel_stamp = 0
         self.command_at = 0
-        self.client_at = 0
         self.vio_frames = 0
 
     def select(self, mode):
@@ -330,7 +335,69 @@ class Bridge(Node):
             ]
 
     def result(self, m):
-        self.report = json.loads(m.data)
+        with self.lock:
+            self.report = json.loads(m.data)
+
+    def planner_pose(self, msg):
+        # The SDK cancels by replacing the active goal with the current odom pose.
+        # Only use a new sample after the velocity lease has been revoked.
+        with self.lock:
+            if (
+                self.clear_since is None
+                or self.clear_stamp
+                or self.armed
+                or self.mode != "nav"
+                or not 0.35 <= now() - self.clear_since < 5
+                or self.report.get("request_id") != self.expected
+                or self.report.get("state") not in ("planning", "global")
+                or msg.header.frame_id != "odom"
+                or self.count_publishers("/planning/body_odom") != 1
+                or self.count_publishers("/go2/web_nav/goal") != 1
+                or self.goal_pub.get_subscription_count() != 1
+            ):
+                return
+            stamp = self.get_clock().now()
+            sample = msg.header.stamp
+            age = stamp.nanoseconds - (sample.sec * 10**9 + sample.nanosec)
+            point = msg.pose.pose.position
+            if not 0 <= age < 550_000_000 or not all(
+                math.isfinite(v) for v in (point.x, point.y, point.z)
+            ):
+                return
+            cancel = PoseStamped()
+            cancel.header.frame_id = "odom"
+            cancel.header.stamp = stamp.to_msg()
+            cancel.pose.position = point
+            cancel.pose.orientation.w = 1.0
+            self.clear_stamp = stamp.nanoseconds
+            self.goal_pub.publish(cancel)
+
+    def planner_path(self, msg):
+        with self.lock:
+            stamp = msg.header.stamp
+            if self.clear_stamp and stamp.sec * 10**9 + stamp.nanosec >= self.clear_stamp:
+                self.empty_path = msg.header.frame_id == "map" and not msg.poses
+
+    def clear_timed_out(self):
+        with self.lock:
+            return self.clear_since is not None and now() - self.clear_since >= 5
+
+    def check_clear(self):
+        # Status and the retained SCAN input can arrive in either order. A goal
+        # in the same cell normally ends as "failed" with an empty path.
+        seq = self.report.get("request_id")
+        if self.report.get("state") not in ("completed", "failed"):
+            return
+        if self.clear_stamp:
+            if seq != self.expected + 1 or not self.empty_path:
+                return
+        elif seq != self.expected:
+            return
+        self.clear_since = None
+        self.clear_stamp = 0
+        self.cleared_id = seq
+        self.route = []
+        self.reason = ""
 
     def localized(self):
         return (
@@ -360,28 +427,36 @@ class Bridge(Node):
             and self.localized()
         )
 
-    def disarm(self, reason):
+    def disarm(self, reason, *, clear=False):
         with self.lock:
             if self.armed:
                 self.armed = False
-                self.lease = ""
+                self.goal_id = ""
                 self.reason = reason
                 self.velocity_pub.publish(Twist())
+                self.get_logger().info(
+                    f"独立导航停止 request_id={self.expected} 原因={reason}"
+                )
+                if clear and self.mode == "nav":
+                    self.clear_since = now()
+                    self.empty_path = False
+            if not clear:
+                self.clear_since = None
+                self.clear_stamp = 0
 
-    def update_goal(self, action, lease):
-        # A delayed cancellation or heartbeat must never affect a newer goal.
+    def cancel_goal(self, goal_id):
+        # After reconnect the console can cancel the task it sees. A delayed
+        # request must never cancel a subsequent task, even after a restart.
         with self.lock:
-            require(self.armed and lease and lease == self.lease, "任务已结束")
-            if action == "cancel":
-                self.disarm("已取消，请退出导航档并停服清空旧路线")
-            else:
-                self.client_at = now()
+            require(
+                self.armed and goal_id and goal_id == self.goal_id,
+                "任务已变化，请刷新状态",
+            )
+            self.disarm("已取消", clear=True)
 
     def check(self):
         if not self.enabled() or self.generation != self.lock_generation:
             return "定位或控制权变化"
-        if now() - self.client_at > 0.85:
-            return "网页心跳中断"
         if now() - self.command_at > 180:
             return "单次任务超时"
         if (
@@ -400,10 +475,12 @@ class Bridge(Node):
 
     def watchdog(self):
         with self.lock:
+            if self.clear_since is not None and not self.clear_timed_out():
+                self.check_clear()
             if self.armed:
                 why = self.check()
                 if why:
-                    self.disarm(why)
+                    self.disarm(why, clear=why != "路线已结束")
 
     def velocity(self, m):
         with self.lock:
@@ -411,7 +488,7 @@ class Bridge(Node):
                 return
             why = self.check()
             if why:
-                self.disarm(why)
+                self.disarm(why, clear=why != "路线已结束")
                 return
             if (
                 self.report.get("request_id") != self.expected
@@ -423,20 +500,17 @@ class Bridge(Node):
                 return
             if self.count_publishers("/go2/web_nav/velocity") != 1:
                 return
+            velocity = (m.linear.x, m.linear.y, m.angular.z)
+            if not all(math.isfinite(v) for v in velocity):
+                self.disarm("无效速度", clear=True)
+                return
             out = Twist()
-            for obj, axis, v, limit in [
-                (out.linear, "x", m.linear.x, 0.30),
-                (out.linear, "y", m.linear.y, 0.18),
-                (out.angular, "z", m.angular.z, 0.50),
-            ]:
-                if not math.isfinite(v):
-                    self.disarm("无效速度")
-                    return
-                setattr(obj, axis, min(limit, max(-limit, v)))
+            out.linear.x, out.linear.y, out.angular.z = velocity
             self.velocity_pub.publish(out)
 
     def send(self, data):
         with self.lock:
+            require(self.clear_since is None, "正在清除旧路线，请稍候")
             require(
                 not self.armed
                 and self.enabled()
@@ -469,16 +543,16 @@ class Bridge(Node):
             target.pose.orientation.z = math.sin(yaw / 2)
             target.pose.orientation.w = math.cos(yaw / 2)
             target.header.stamp = self.get_clock().now().to_msg()
+            self.cleared_id = None
             self.expected = int(self.report["request_id"]) + 1
-            self.client_at = self.command_at = now()
+            self.command_at = now()
             self.sent_ns = time.time_ns()
             self.lock_generation = self.generation
             self.reason = ""
             self.route = []
-            self.lease = secrets.token_urlsafe(16)
+            self.goal_id = secrets.token_urlsafe(16)
             self.goal_pub.publish(target)
             self.armed = True
-            return self.lease
 
     def frame(self):
         require(
@@ -797,6 +871,8 @@ class Services:
         }
 
     def report(self):
+        with bridge.lock:
+            goal_id = bridge.goal_id if bridge.armed else ""
         task = bridge.build_task
         picture = self.picture
         surface = bridge.surface
@@ -831,7 +907,11 @@ class Services:
             else "未定位",
             "route": bridge.route if self.mode in ("nav", "both") else [],
             "progress": bridge.report.get("state", ""),
-            "armed": bridge.armed,
+            "cleared": bridge.cleared_id is not None
+            and bridge.report.get("request_id") == bridge.cleared_id,
+            "clearing": bridge.clear_since is not None,
+            "armed": bool(goal_id),
+            "goal_id": goal_id,
             "reason": bridge.reason,
             "trail": (bridge.trail[:-1:4] + bridge.trail[-1:])
             if self.mode == "mapping"
@@ -1258,6 +1338,11 @@ class Services:
                             )
                             + "，请检查地图管理"
                         )
+                    elif self.mode == "nav" and bridge.clear_timed_out():
+                        # Never treat a lost acknowledgement as a successful cancel.
+                        reason = bridge.reason
+                        self.shutdown(False)
+                        self.result = f"{reason}，路线清除确认失败，已关闭独立导航，请重新启动"
                     elif exited:
                         bridge.disarm("视觉进程退出")
                         self.result = "视觉服务异常退出，请停服检查日志"
@@ -1327,9 +1412,11 @@ class Api(BaseHTTPRequestHandler):
         require(0 < n <= 2048, "请求长度无效")
         data = json.loads(self.rfile.read(n))
         name = data["action"]
-        if name in ("cancel", "heartbeat"):
-            bridge.update_goal(name, data.get("lease"))
+        if name == "cancel":
+            bridge.cancel_goal(data.get("goal_id"))
         elif name == "goal":
+            # A cached client expects closing the page to stop the robot.
+            require(data.get("onboard") is True, "请刷新网页并确认断网后继续导航")
             require(
                 svc.mode == "nav"
                 and not svc.job.locked()
@@ -1338,7 +1425,7 @@ class Api(BaseHTTPRequestHandler):
                 and still(robot()),
                 "需独立导航、停稳并确认目标",
             )
-            return self.reply(200, {"lease": bridge.send(data)})
+            bridge.send(data)
         else:
             require(
                 name
