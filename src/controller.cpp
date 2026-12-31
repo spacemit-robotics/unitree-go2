@@ -1113,9 +1113,11 @@ VelocityCommand Controller::policy_command(TimePoint now) {
         return {};
     const bool producer_fresh = velocity_at_ != TimePoint{} && now >= velocity_at_ &&
         seconds(now - velocity_at_) <= config_.command_timeout;
-    if (producer_fresh && walking_mode(mode_))
+    const bool apply_slew = velocity_source_ == VelocitySource::kManual ||
+        velocity_source_ == VelocitySource::kPersonFollow;
+    if (producer_fresh && apply_slew && walking_mode(mode_))
         return ramp_velocity(velocity_, now);
-    // A stale producer drops the input to zero and restarts its ramp after reconnecting.
+    // Restart from zero after a timeout or a handoff from navigation or AI.
     ramped_velocity_ = {};
     ramped_velocity_at_ = {};
     return producer_fresh && now < velocity_deadline_ ? velocity_ : VelocityCommand{};

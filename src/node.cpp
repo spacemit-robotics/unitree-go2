@@ -353,13 +353,19 @@ Node::Node() : rclcpp::Node("go2") {
     direct_velocity_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel_direct", 10);
     velocity_sub_ = create_subscription<geometry_msgs::msg::Twist>(
         "/cmd_vel_direct", rclcpp::SensorDataQoS(),
-        [this](geometry_msgs::msg::Twist::ConstSharedPtr msg) {
+        [this](geometry_msgs::msg::Twist::ConstSharedPtr msg, const rclcpp::MessageInfo& info) {
             const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
             if (follow_source_.load() != FollowSource::kNone) return;
             try {
+                // Terminal publishers on the same topic still use the manual ramp.
+                auto source = VelocitySource::kManual;
+                if (*direct_velocity_pub_ == info.get_rmw_message_info().publisher_gid) {
+                    if (navigation_mode_.load()) source = VelocitySource::kNavigation;
+                    else if (ai_agent_mode_.load()) source = VelocitySource::kAiAgent;
+                }
                 controller_->set_velocity({static_cast<float>(msg->linear.x), static_cast<float>(msg->linear.y),
                                                 static_cast<float>(msg->angular.z)},
-                    SteadyClock::now());
+                    SteadyClock::now(), TimePoint::max(), source);
             } catch (const std::exception& e) {
                 RCLCPP_WARN(get_logger(), "收到无效速度指令：%s", e.what());
             }

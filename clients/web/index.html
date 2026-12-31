@@ -45,12 +45,13 @@
               <small id="map-help"></small>
             </div>
             <canvas id="site-map" aria-label="点选目标，拖动调整朝向"></canvas><span id="empty-map">等待点云</span></div>
+          <div id="goal-places" role="group" aria-label="选择目的地" hidden></div>
         </div>
         <div id="site-info" role="status"></div>
         <div id="site-actions">
           <button data-job="walk">平地遥控</button>
           <button data-job="abort" class="danger">取消建图</button>
-          <select id="target" aria-label="选择目的地"></select>
+          <button type="button" id="target" aria-controls="goal-places" aria-expanded="false">选地点 ▾</button>
           <button data-job="goal">开始导航</button>
           <button data-job="cancel" class="danger">取消导航</button>
           <button data-job="exit">收起</button>

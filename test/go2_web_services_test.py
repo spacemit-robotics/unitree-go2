@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
@@ -25,6 +26,161 @@ with patch.dict(os.environ, GO2_SITE_CONFIG="test.json"), patch.object(
     Path, "read_text", side_effect=CONFIG
 ):
     import go2_web_services as web
+
+
+class RouteCleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.b = b = Mock(spec=web.Bridge)
+        b.lock = threading.RLock()
+        b.mode = "nav"
+        web.Bridge.reset(b)
+        b.armed = True
+        b.goal_id = "test"
+        b.expected = 7
+        b.report = {"request_id": 7, "state": "global"}
+        b.route = [[1, 2]]
+        b.goal_pub = Mock()
+        b.velocity_pub = Mock()
+        b.goal_pub.get_subscription_count.return_value = 1
+        b.count_publishers.return_value = 1
+        b.get_clock.return_value.now.return_value = web.rclpy.time.Time(seconds=10)
+        b.disarm = web.Bridge.disarm.__get__(b)
+        b.clear_timed_out = web.Bridge.clear_timed_out.__get__(b)
+        b.check_clear = web.Bridge.check_clear.__get__(b)
+        self.odom = web.Odometry()
+        self.odom.header.frame_id = "odom"
+        self.odom.header.stamp.sec = 10
+        self.odom.pose.pose.position.x = 3.0
+
+    def test_interrupt_clears_once_and_waits_for_both_acknowledgements(self):
+        b = self.b
+        b.check.return_value = "定位或控制权变化"
+        web.Bridge.watchdog(b)
+        b.velocity_pub.publish.assert_called_once_with(web.Twist())
+        self.assertFalse(b.armed)
+        self.assertEqual(b.goal_id, "")
+        b.clear_since -= 0.5
+        for _ in range(2):
+            web.Bridge.planner_pose(b, self.odom)
+        b.goal_pub.publish.assert_called_once()
+        goal = b.goal_pub.publish.call_args.args[0]
+        self.assertEqual(goal.header.frame_id, "odom")
+        self.assertEqual(goal.pose.position.x, 3)
+        b.report = {"request_id": 8, "state": "failed"}
+        path = web.Route()
+        path.header.frame_id = "map"
+        path.header.stamp.sec = 9
+        web.Bridge.planner_path(b, path)
+        web.Bridge.watchdog(b)
+        with self.assertRaisesRegex(ValueError, "清除旧路线"):
+            web.Bridge.send(b, {})
+        path.header.stamp.sec = 10
+        web.Bridge.planner_path(b, path)
+        web.Bridge.watchdog(b)
+        self.assertIsNone(b.clear_since)
+        self.assertEqual(b.cleared_id, 8)
+        self.assertEqual(b.route, [])
+        self.assertFalse(b.armed)
+
+    def test_cancel_never_uses_stale_odom_or_replaces_another_goal(self):
+        b = self.b
+        web.Bridge.cancel_goal(b, "test")
+        b.clear_since -= 0.5
+        self.odom.header.stamp.sec = 9
+        web.Bridge.planner_pose(b, self.odom)
+        self.odom.header.stamp.sec = 10
+        b.report["request_id"] = 8
+        web.Bridge.planner_pose(b, self.odom)
+        b.goal_pub.publish.assert_not_called()
+        b.clear_since -= 6
+        self.assertTrue(b.clear_timed_out())
+        with self.assertRaisesRegex(ValueError, "清除旧路线"):
+            web.Bridge.send(b, {})
+
+    def test_onboard_goal_survives_browser_loss_but_not_control_loss(self):
+        b = self.b
+        b.check = web.Bridge.check.__get__(b)
+        b.enabled.return_value = True
+        b.generation = b.lock_generation = "1"
+        b.command_at = web.now() - 15
+        web.Bridge.watchdog(b)
+        self.assertTrue(b.armed)
+        b.velocity_pub.publish.assert_not_called()
+        b.enabled.return_value = False
+        web.Bridge.watchdog(b)
+        self.assertFalse(b.armed)
+        b.velocity_pub.publish.assert_called_once_with(web.Twist())
+
+    def test_task_deadline_still_stops_onboard_goal(self):
+        b = self.b
+        b.check = web.Bridge.check.__get__(b)
+        b.enabled.return_value = True
+        b.generation = b.lock_generation = "1"
+        b.command_at = web.now() - 181
+        web.Bridge.watchdog(b)
+        self.assertEqual(b.reason, "单次任务超时")
+        b.velocity_pub.publish.assert_called_once_with(web.Twist())
+
+    def test_reconnected_cancel_matches_only_the_current_goal(self):
+        b = self.b
+        for goal_id in (None, "", "old"):
+            with self.assertRaisesRegex(ValueError, "任务已变化"):
+                web.Bridge.cancel_goal(b, goal_id)
+        self.assertTrue(b.armed)
+        web.Bridge.cancel_goal(b, b.goal_id)
+        self.assertFalse(b.armed)
+        b.velocity_pub.publish.assert_called_once_with(web.Twist())
+
+    def test_completion_never_posts_a_cancel(self):
+        self.b.check.return_value = "路线已结束"
+        web.Bridge.watchdog(self.b)
+        web.Bridge.planner_pose(self.b, self.odom)
+        self.b.goal_pub.publish.assert_not_called()
+        self.assertIsNone(self.b.clear_since)
+
+
+class NavigationVelocityTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge = b = Mock(spec=web.Bridge)
+        b.lock = threading.RLock()
+        b.armed = True
+        b.check.return_value = ""
+        b.expected = 7
+        b.report = {"request_id": 7, "state": "global"}
+        b.count_publishers.return_value = 1
+        b.velocity_pub = Mock()
+        b.vel_stamp = 1_000_000_000
+        b.sent_ns = 0
+        clock = patch.object(web.time, "time_ns", return_value=b.vel_stamp)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_forwards_planner_velocity_on_planar_axes_only(self):
+        for sign in (1, -1):
+            msg = web.Twist()
+            msg.linear.x = sign * 0.65
+            msg.linear.y = -sign * 0.25
+            msg.angular.z = sign * 0.8
+            msg.linear.z = msg.angular.x = msg.angular.y = 1.0
+            web.Bridge.velocity(self.bridge, msg)
+            expected = web.Twist()
+            expected.linear.x = sign * 0.65
+            expected.linear.y = -sign * 0.25
+            expected.angular.z = sign * 0.8
+            self.bridge.velocity_pub.publish.assert_called_once_with(expected)
+            self.bridge.velocity_pub.reset_mock()
+
+    def test_nonfinite_velocity_disarms(self):
+        msg = web.Twist()
+        msg.angular.z = float("nan")
+        web.Bridge.velocity(self.bridge, msg)
+        self.bridge.disarm.assert_called_once()
+        self.bridge.velocity_pub.publish.assert_not_called()
+
+    def test_stale_velocity_is_dropped(self):
+        self.bridge.vel_stamp -= 200_000_000
+        web.Bridge.velocity(self.bridge, web.Twist())
+        self.bridge.velocity_pub.publish.assert_not_called()
 
 
 class AgentServiceTest(unittest.TestCase):

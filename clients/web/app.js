@@ -667,7 +667,7 @@
       robotsDialog.close();
       return;
     }
-    const cancellation = site.leave();
+    site.leave();
     switchingRobot = true;
     updateControls();
     stop();
@@ -689,7 +689,6 @@
         }
       } catch (_) { /* The previous controller also has its command watchdog. */ }
     }
-    await cancellation;
     disconnectControl();
     selectedRobot = robot;
     sending = false;
@@ -1083,12 +1082,13 @@
     const box = $("#workspace"), app = $(".app"), note = $("#site-info");
     const canvas = $("#site-map"), ctx = canvas.getContext("2d"), eye = $("#left-eye img");
     const target = $("#target"), dialog = $("#site-dialog");
+    const picker = $("#goal-places");
     const actionDialog = $("#site-action"), actionInput = actionDialog.querySelector("input");
     const button = name => document.querySelector('[data-job="' + name + '"]');
     const root = location.protocol + "//" + location.hostname + ":8084";
     const labels = {off:"服务已停止", agent:"普通 Agent", both:"Agent + 导航", nav:"独立导航", mapping:"正在录制", building:"离线建图"};
     let page = 0, state, chosen, zoom = 1, center, map, imageKey, transform, cachedNames;
-    let polling = false, imaging = false, busy = false, expanded = false, lease = "", requestId = 0;
+    let polling = false, imaging = false, busy = false, expanded = false, requestId = 0;
     let until = 0, down, pendingFrame = false, unlocking = false;
     const local = () => applicationVerified && localRobot && selectedRobot === localRobot && !switchingRobot;
     const shown = () => page >= 5 && local() && !document.hidden;
@@ -1098,62 +1098,49 @@
       note.textContent = text;
     };
     async function call(path, data, binary = false) {
-      // Only a cancellation bound to an existing local goal may finish after switching.
-      const cancelling = data?.action === "cancel" && !!data.lease;
-      if (!local() && !cancelling) throw Error("请直接打开目标机器狗的网页");
+      if (!local()) throw Error("请直接打开目标机器狗的网页");
       const session = robotGeneration;
       const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 3500);
       try {
         const response = await fetch(root + "/" + path, {
           headers: data ? {"Content-Type":"application/json"} : {},
           method: data ? "POST" : "GET", body: data ? JSON.stringify(data) : undefined,
-          signal:ctl.signal, cache:"no-store", credentials:"omit", keepalive:!!cancelling,
+          signal:ctl.signal, cache:"no-store", credentials:"omit", keepalive:data?.action === "cancel",
         });
         if (!response.ok) throw Error((await response.json()).error || "请求失败");
         const result = binary ? await response.blob() : await response.json();
-        if (!cancelling && (session !== robotGeneration || !local())) {
-          if (data?.action === "goal" && result.lease) await cancelGoal(result.lease);
-          throw Error("设备已切换");
-        }
+        if (session !== robotGeneration || !local()) throw Error("设备已切换");
         return result;
       } finally { clearTimeout(timer); }
     }
     const post = (action,fields={}) => call("action",{action,...fields});
-    async function cancelGoal(token = lease) {
-      if (!token) return;
-      if (token === lease) lease = "";
-      try {
-        await post("cancel", {lease:token});
-      } catch (error) {
-        report("未确认取消，请核对原设备状态 · " + error.message);
-      }
-    }
-    function leave() {
-      const cancellation = cancelGoal();
-      chosen = null; down = null; expanded = false; requestId++;
+    function leave(keepPlace = false) {
+      if (!keepPlace || !chosen?.name) chosen = null;
+      picker.hidden = true; down = null; expanded = false; requestId++;
       box.hidden = true;
       app.classList.remove("split","working");
       if (dialog.open) dialog.close();
       if (actionDialog.open) actionDialog.close();
       if (eye.src) URL.revokeObjectURL(eye.src);
       eye.removeAttribute("src"); eye.hidden = true;
-      return cancellation;
     }
     function restore() {
       if (page < 5) return;
       state = null; until = 0; cachedNames = null;
       map?.close(); map = null; imageKey = null; transform = null;
-      target.replaceChildren();
+      picker.replaceChildren();
       if (local()) show(page);
       layout(); draw();
     }
     function show(p) {
       if (page >= 5 || p >= 5) stop();
-      leave(); page = p;
+      leave(true); page = p;
+      state = null;
       if (p < 5) return;
       box.hidden = false; app.classList.add("working");
       $("#site-title").textContent = p === 5 ? "服务与导航" : "建图与地点";
       note.textContent = !local() ? "请直接打开目标机器狗的网页" : "连接中…";
+      layout();
       refresh();
     }
     function taskPanel(s){
@@ -1212,9 +1199,16 @@
         !state ? "连接中…" : s.sites.length ? "请在第 7 页选择可导航的地图" :
         page===5 ? "暂无地图，可使用普通 Agent" : "暂无地图，点击「开始录制」采集第一张地图";
       target.hidden=button("goal").hidden=button("cancel").hidden=!nav;
+      target.disabled=!nav || !!s.armed || !s.places?.length;
+      if(target.disabled)picker.hidden=true;
+      const selected=chosen?.name ? s.places?.findIndex(isChosen) : -1;
+      target.textContent=picker.hidden ? (selected>=0 ? (selected+1)+" · "+chosen.name : "选地点")+" ▾" : "收起地点 ▴";
+      target.classList.toggle("selected",!!chosen?.name);
+      target.setAttribute("aria-expanded",String(!picker.hidden));
       button("cancel").disabled=!s.armed;
-      button("goal").disabled=!navSelected || !inGait || !s.stable || !chosen || !!s.armed || s.busy || s.generation!==chosen?.generation;
-      button("goal").textContent="确认出发";
+      button("goal").disabled=!nav || !!s.clearing || !picker.hidden || !navSelected || !inGait || !s.stable || !s.position ||
+        !chosen || !!s.armed || busy || s.busy || s.generation!==chosen.generation || s.site!==chosen.site;
+      button("goal").textContent=s.clearing?"清除路线中…":"确认出发";
       for(const name of ["agent","both","nav","mapping","stop","save","preview","mark","places","maps","unlock","screen"]){
         const b=button(name);
         b.classList.toggle("selected",s.mode===name);
@@ -1233,6 +1227,38 @@
           (name==="screen" && mapping) ||
           (name==="mark" && !(s.mode==="both" && s.stable));
       }
+    }
+    function isChosen(p){
+      return !!chosen?.name && chosen.name===p.name && chosen.xyz[0]===p.x && chosen.xyz[1]===p.y && chosen.xyz[2]===p.yaw;
+    }
+    function drawNumbers(places,at,width,height){
+      const points=places.map(p=>at([p.x,p.y]));
+      const labels=[];
+      ctx.textAlign="center";ctx.textBaseline="middle";ctx.font="bold 12px sans-serif";
+      // Keep labels clear of nearby waypoints, including almost coincident marks.
+      points.forEach(([x,y],i)=>{
+        if(x<0 || y<0 || x>width || y>height)return;
+        const text=String(i+1), radius=Math.max(9,Math.ceil(ctx.measureText(text).width/2)+3);
+        let best;
+        for(const distance of [17,28,40]){
+          for(const [dx,dy] of [[1,0],[-1,0],[0,-1],[0,1],[.71,-.71],[-.71,.71],[.71,.71],[-.71,-.71]]){
+            const a=Math.max(radius+1,Math.min(width-radius-1,x+dx*distance));
+            const b=Math.max(radius+1,Math.min(height-radius-1,y+dy*distance));
+            const cost=points.filter(([u,v])=>Math.hypot(u-a,v-b)<radius+5).length+
+              labels.filter(l=>Math.hypot(l.a-a,l.b-b)<radius+l.radius+2).length*2;
+            if(!best || cost<best.cost)best={a,b,cost,radius};
+            if(!cost)break;
+          }
+          if(!best.cost)break;
+        }
+        labels.push(best);
+        const {a,b}=best,selected=isChosen(places[i]);
+        ctx.strokeStyle=selected?"#ffb044":"#f4faff";ctx.lineWidth=1.2;
+        ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(a,b);ctx.stroke();
+        ctx.fillStyle=selected?"#ffb044":"#0c212b";
+        ctx.beginPath();ctx.arc(a,b,radius,0,Math.PI*2);ctx.fill();ctx.stroke();
+        ctx.fillStyle=selected?"#132029":"#fff";ctx.fillText(text,a,b+.5);
+      });
     }
     function draw(){
       const width=canvas.clientWidth, height=canvas.clientHeight;
@@ -1261,14 +1287,16 @@
         ctx.beginPath();line.forEach((p,i)=>i?ctx.lineTo(...at(p)):ctx.moveTo(...at(p)));
         ctx.strokeStyle="#0d2730";ctx.lineWidth=5;ctx.stroke();ctx.strokeStyle="#6dffe0";ctx.lineWidth=2.4;ctx.stroke();
       }
+      drawNumbers(s.places,at,width,height);
       for(const p of s.places)dot([p.x,p.y],"#ffffff",3);
       if(mapping && line.length)dot(line.at(-1),"#48ecda",5);
       if(s.position&&!mapping)dot(s.position,s.stable?"#48ecda":"#ffb65a",5);
       if(chosen)dot(chosen.xyz,"#ffb044",6);
     }
-    const updateGoal = p => {
-      chosen = p ? {xyz:p,generation:state.generation,site:state.site} : null;
-      if(p)report("目标 ("+p[0].toFixed(2)+", "+p[1].toFixed(2)+") · 请核对实际位置与方向");
+    const updateGoal = (p,name=null) => {
+      chosen = p ? {xyz:p,name,generation:state.generation,site:state.site} : null;
+      if(p)report("已选 "+(name || "("+p[0].toFixed(2)+", "+p[1].toFixed(2)+")")+
+        (state.stable?" · 请核对实际位置与方向":" · 等待定位稳定，暂不能出发"),1800);
       draw();layout();
     };
     canvas.onpointerdown=e=>{
@@ -1290,13 +1318,29 @@
       const [x,y,gx,gy]=down;down=null;
       const distance=Math.hypot(e.offsetX-x,e.offsetY-y);
       if(state.mode!=="nav" || page!==5 || state.armed || (zoom>1 && distance>5))return;
-      if(!state.stable)return report("等待连续定位与 VIO 稳定，暂不接受目标");
-      target.value="";
+      if(!state.position && distance<=6)return report("暂无朝向，请拖动指定方向或从列表选地点");
       updateGoal([gx,gy,distance>6?Math.atan2(y-e.offsetY,e.offsetX-x):state.position[2]]);
     };
-    target.onchange=()=>{
-      const p=state.places[target.value];
-      updateGoal(p ? [p.x,p.y,p.yaw] : null);
+    target.onclick=()=>{
+      picker.hidden=!picker.hidden;
+      if(!picker.hidden){
+        for(const b of picker.children){
+          const p=state.places[b.value];
+          b.classList.toggle("selected",!!p && isChosen(p));
+        }
+        const row=picker.querySelector(".selected");
+        picker.scrollTop=row ? row.offsetTop-(picker.clientHeight-row.offsetHeight)/2 : 0;
+      }
+      layout();
+    };
+    picker.onclick=e=>{
+      const b=e.target.closest("button");
+      if(!b || !picker.contains(b) || !state || state.mode!=="nav" || state.armed)return;
+      const p=state.places[Number(b.value)];
+      picker.hidden=true;
+      if(b.value==="clear")updateGoal(null);
+      else if(p && p.name===b.textContent)updateGoal([p.x,p.y,p.yaw],p.name);
+      target.focus({preventScroll:true});
     };
     $("#closer").onclick=()=>{zoom=Math.min(12,zoom*1.45);draw();};
     $("#farther").onclick=()=>{zoom=Math.max(1,zoom/1.45);draw();};
@@ -1327,6 +1371,9 @@
       }catch{eye.hidden=true;}finally{pendingFrame=false;}
     }
     function serviceHint(s){
+      if(s.armed)return "导航执行中，离开网页后继续";
+      if(s.clearing)return "已停止转发速度，正在清除旧路线…";
+      if(s.cleared && !chosen && !s.busy)return s.navigation ? "旧路线已清除，请重新选点" : "旧路线已清除，请先切回导航档";
       if(s.busy || s.message.includes("失败") || s.message.includes("上次选用的地图不可用") || s.reason)return s.reason || s.message;
       if(s.agent_service==="activating")return "Agent 正在启动，请等待模型加载";
       if(["deactivating","transition"].includes(s.agent_service))return "正在同步 Agent 服务状态";
@@ -1345,7 +1392,8 @@
         return "AI 档已选，启动后语音可触发动作";
       }
       if(s.mode==="nav")return s.navigation ?
-        (s.stable?"核对现场后选点，确认出发":"等待稳定定位") : "导航服务运行中，控制已退出";
+        (s.stable ? (chosen?"核对目标与朝向后确认出发":"核对现场后选点，确认出发") :
+          (chosen?"目标已保留，等待定位稳定":"可预选地点，等待定位稳定")) : "导航服务运行中，控制已退出";
       if(s.agent?.active_actions?.length || (s.mode==="both" && ["planning","global"].includes(s.progress)))
         return "动作或导航执行中，结束并停稳后可切换";
       if(s.agent?.latch?.latched)return "锁存中，排除原因并确认可独立制动后再解锁";
@@ -1358,18 +1406,32 @@
       try{
         const s=await call("status");if(!shown() || current!==requestId)return;
         if(state?.mode!==s.mode || s.preview!==state?.preview){
-          center=null;zoom=1;chosen=null;imageKey=null;map?.close();map=null;transform=null;eye.hidden=true;
+          center=null;zoom=1;picker.hidden=true;imageKey=null;map?.close();map=null;transform=null;eye.hidden=true;
           if(s.mode==="nav" && page===5)expanded=true;
           if(s.mode==="off")expanded=false;
         }
-        state=s;
-        if(chosen && (!s.navigation || s.ai || !s.stable || chosen.generation!==s.generation || chosen.site!==s.site)){
-          chosen=null;target.value="";
+        // Keep a map selection through tracking loss, but invalidate any open confirmation.
+        if(chosen && (s.mode!=="nav" || s.site!==chosen.site || (s.preview && s.preview!==s.site) || s.armed)){
+          chosen=null;
+        }else if(chosen && (chosen.generation!==s.generation || (state?.stable && !s.stable) ||
+                 (state?.navigation && !s.navigation) || (!state?.ai && s.ai))){
+          chosen={...chosen,generation:s.generation};
         }
+        state=s;
         const names=JSON.stringify(s.places);
         if(names!==cachedNames){
-          cachedNames=names;target.replaceChildren(new Option("地图选点",""));
-          s.places.forEach((p,i)=>target.add(new Option(p.name,i)));
+          cachedNames=names;picker.hidden=true;picker.replaceChildren();
+          const addPlace=(name,value)=>{
+            const b=document.createElement("button");
+            b.type="button";b.textContent=name;b.value=value;
+            if(value!=="clear")b.dataset.number=String(value+1);
+            picker.append(b);
+          };
+          s.places.forEach((p,i)=>addPlace(p.name,i));
+          addPlace("清除选点","clear");
+          if(chosen?.name){
+            if(!s.places.some(isChosen))chosen=null;
+          }
         }
         const gear=s.ai?" · AI 档":s.navigation?" · 导航档":"";
         const lock=s.agent?.latch?.latched?" · 锁存中":"";
@@ -1377,12 +1439,13 @@
         const siteName=(previewing?"预览 · ":"")+(s.sites.find(m=>m.key===s.preview)?.name || "");
         $("#site-title").textContent=labels[s.mode]+gear+lock+(s.recording || s.building ? " · "+(s.recording || s.building).name : siteName ? " · "+siteName : "");
         const currentInfo=s.mode==="mapping" ? s.tracking+" · "+s.frames+" 帧 · "+s.distance+" m" :
-          ["nav","both"].includes(s.mode)?[s.localization,s.tracking,s.stable?"定位稳定":"请勿出发",s.progress].filter(Boolean).join(" · "):"";
+          ["nav","both"].includes(s.mode)?[s.localization,s.tracking,s.stable?"定位稳定":"请勿出发",s.cleared?"":s.progress].filter(Boolean).join(" · "):"";
         if(Date.now()>until)note.textContent=[currentInfo,serviceHint(s)].filter(Boolean).join(" ｜ ");
         note.classList.toggle("warn",s.message.includes("失败") || !!s.reason);
         layout();draw();cloud(s);
       }catch(e){
-        state=null;down=null;chosen=null;eye.hidden=true;
+        if(current!==requestId)return;
+        state=null;down=null;chosen=chosen?.name ? {...chosen} : null;eye.hidden=true;
         layout();report(e.message);
       }finally{polling=false;}
     }
@@ -1428,7 +1491,13 @@
         if(s.mode!=="off" && name==="preview"){report("上方显示当前地图，切换预览请先停止服务");return;}
         list(name);return;
       }
-      if(name==="cancel")return cancelGoal();
+      if(name==="cancel"){
+        if(!s.armed || !s.goal_id)throw Error("请刷新导航状态");
+        try{await post("cancel",{goal_id:s.goal_id});}
+        catch(e){report("未确认取消，请核对设备状态 · "+e.message);}
+        finally{refresh();}
+        return;
+      }
       if(!controlEnabled())throw Error("请先确认本机网页已连接并持有遥控权");
       if(s.busy)throw Error("请等待上一项操作结束");
       if(["agent","nav","both","mapping","unlock","goal","walk"].includes(name) && (heldKeys.size || axes.some(v=>v!==0)))throw Error("请先松开摇杆和方向键");
@@ -1470,16 +1539,20 @@
         return;
       }
       if(name==="goal"){
-        if(!chosen || !s.stable || s.generation!==chosen.generation || !s.position)throw Error("先核对位置并重新选点");
+        if(typeof s.goal_id!=="string")throw Error("请更新板端导航服务");
+        if(s.clearing)throw Error("正在清除旧路线，请稍候");
+        if(!chosen || s.mode!=="nav" || s.armed || s.site!==chosen.site || s.generation!==chosen.generation)
+          throw Error("先核对位置并重新选点");
+        if(!s.stable || !s.position)throw Error("请等待定位稳定后重新确认");
         if(!s.navigation || s.ai || s.base!=="walk")throw Error("请先在第 3 页选导航档并重新核对位置");
         if(!confirmed)return ask(name,fields,"确认导航目标",
-          "实机将移动至 ("+chosen.xyz[0].toFixed(2)+", "+chosen.xyz[1].toFixed(2)+")。请确认地图与现场一致、路径清空、有人可独立急停。","确认出发");
-        fields={goal:chosen.xyz,site:chosen.site,generation:chosen.generation,confirmed:true};
+          (chosen.name ? (s.places.findIndex(isChosen)+1)+" · "+chosen.name+"　" : "")+"实机将移动至 ("+chosen.xyz[0].toFixed(2)+", "+chosen.xyz[1].toFixed(2)+")。离开网页或断网后仍会继续导航。请确认地图与现场一致、路径清空、有人可独立急停。","确认出发");
+        fields={goal:chosen.xyz,site:chosen.site,generation:chosen.generation,confirmed:true,onboard:true};
       }
       busy=true;layout();report(name==="unlock"?"正在解除 Agent 锁存…":"请求已提交…",600);
       try{
         const request=requestId;
-        const result=await post(name,fields);
+        await post(name,fields);
         if(name==="unlock"){
           // POST acknowledges queuing. Only a fresh status can confirm success.
           const seq=requestId;
@@ -1497,10 +1570,7 @@
           }
           report("未确认解除结果，请查看锁存状态");
         }
-        if(result.lease){
-          if(!shown() || page!==5 || request!==requestId)await cancelGoal(result.lease);
-          else lease=result.lease;
-        }
+        if(name==="goal" && request===requestId)chosen=null;
         if(name==="preview"){expanded=true;layout();}
       }finally{unlocking=false;busy=false;layout();refresh();}
     }
@@ -1535,20 +1605,9 @@
     $("#list-close").onclick=()=>dialog.close();
     document.querySelectorAll("[data-job]").forEach(b=>b.onclick=()=>run(b.dataset.job));
     document.addEventListener("visibilitychange",()=>{
-      if(document.hidden){
-        if(actionDialog.open)actionDialog.close();
-        cancelGoal();
-      }
+      if(document.hidden && actionDialog.open)actionDialog.close();
+      if(!document.hidden)refresh();
     });
-    let beating=false;
-    window.setInterval(async()=>{
-      if(!lease || !shown() || page!==5 || !controlEnabled() || beating)return;
-      beating=true;
-      const token = lease;
-      try { await post("heartbeat",{lease:token}); }
-      catch { if (token === lease) lease = ""; }
-      finally { beating=false; }
-    },200);
     window.setInterval(refresh,600);window.setInterval(frame,250);
     layout();
     return {show,leave,restore};

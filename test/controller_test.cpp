@@ -465,6 +465,34 @@ int main() {
         brake(c.tick(fresh(4.14), at(4.14)));
     }
 
+    // Navigation and AI commands reach the walk policy in one tick, including a stop.
+    for (auto source : {go2::VelocitySource::kNavigation, go2::VelocitySource::kAiAgent}) {
+        go2::Controller c(test_controller_config());
+        stand(c);
+        assert(c.set_mode(Mode::kWalk, fresh(2), at(2)).accepted);
+        const auto check = [&](double t, go2::VelocityCommand expected) {
+            const auto request = c.prepare_policy(fresh(t), at(t));
+            assert(request);
+            near(request->observation[6], expected.vx);
+            near(request->observation[7], expected.vy);
+            near(request->observation[8], expected.yaw);
+        };
+        const go2::VelocityCommand target{.7F, -.2F, .6F};
+        c.set_velocity(target, at(2.2), at(3), source);
+        check(2.2, target);
+        c.set_velocity({}, at(2.22), at(3), source);
+        check(2.22, {});
+        c.set_velocity(target, at(2.24), at(3), source);
+        check(2.24, target);
+        check(2.6, {}); // Producer timed out before its explicit deadline.
+        c.set_velocity(target, at(2.62), at(2.64), source);
+        check(2.62, target);
+        check(2.64, {});
+        c.set_velocity(target, at(2.66));
+        check(2.66, {});
+        check(2.68, {.08F, -.08F, .16F});
+    }
+
     // Verify both limits after slew and final policy observation assembly.
     for (auto source : {go2::VelocitySource::kManual, go2::VelocitySource::kPersonFollow}) {
         go2::Controller c(test_controller_config());
