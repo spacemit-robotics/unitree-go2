@@ -1087,6 +1087,7 @@
     const button = name => document.querySelector('[data-job="' + name + '"]');
     const root = location.protocol + "//" + location.hostname + ":8084";
     const labels = {off:"服务已停止", agent:"普通 Agent", both:"Agent + 导航", nav:"独立导航", mapping:"正在录制", building:"离线建图"};
+    let inspected = -1; // Read-only highlight for Agent + navigation. Never a goal.
     let page = 0, state, chosen, zoom = 1, center, map, imageKey, transform, cachedNames;
     let polling = false, imaging = false, busy = false, expanded = false, requestId = 0;
     let until = 0, down, pendingFrame = false, unlocking = false;
@@ -1116,6 +1117,7 @@
     const post = (action,fields={}) => call("action",{action,...fields});
     function leave(keepPlace = false) {
       if (!keepPlace || !chosen?.name) chosen = null;
+      inspected = -1;
       picker.hidden = true; down = null; expanded = false; requestId++;
       box.hidden = true;
       app.classList.remove("split","working");
@@ -1198,12 +1200,16 @@
       $("#empty-map").textContent=mapping || s.picture ? "等待点云" :
         !state ? "连接中…" : s.sites.length ? "请在第 7 页选择可导航的地图" :
         page===5 ? "暂无地图，可使用普通 Agent" : "暂无地图，点击「开始录制」采集第一张地图";
-      target.hidden=button("goal").hidden=button("cancel").hidden=!nav;
-      target.disabled=!nav || !!s.armed || !s.places?.length;
+      const lookup=s.mode==="both" && page===5;
+      button("goal").hidden=button("cancel").hidden=!nav;
+      target.hidden=!(nav || lookup);
+      target.disabled=(!lookup && (!nav || !!s.armed)) || !s.places?.length;
+      picker.setAttribute("aria-label",lookup ? "地点编号与名称" : "选择目的地");
       if(target.disabled)picker.hidden=true;
-      const selected=chosen?.name ? s.places?.findIndex(isChosen) : -1;
-      target.textContent=picker.hidden ? (selected>=0 ? (selected+1)+" · "+chosen.name : "选地点")+" ▾" : "收起地点 ▴";
-      target.classList.toggle("selected",!!chosen?.name);
+      const selected=lookup ? inspected : chosen?.name ? s.places?.findIndex(isChosen) : -1;
+      const caption=selected>=0 ? (selected+1)+" · "+s.places[selected].name : lookup ? "地点对照" : "选地点";
+      target.textContent=picker.hidden ? caption+" ▾" : "收起地点 ▴";
+      target.classList.toggle("selected",selected>=0);
       target.setAttribute("aria-expanded",String(!picker.hidden));
       button("cancel").disabled=!s.armed;
       button("goal").disabled=!nav || !!s.clearing || !picker.hidden || !navSelected || !inGait || !s.stable || !s.position ||
@@ -1252,7 +1258,7 @@
           if(!best.cost)break;
         }
         labels.push(best);
-        const {a,b}=best,selected=isChosen(places[i]);
+        const {a,b}=best,selected=state.mode==="both" ? inspected===i : isChosen(places[i]);
         ctx.strokeStyle=selected?"#ffb044":"#f4faff";ctx.lineWidth=1.2;
         ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(a,b);ctx.stroke();
         ctx.fillStyle=selected?"#ffb044":"#0c212b";
@@ -1326,7 +1332,7 @@
       if(!picker.hidden){
         for(const b of picker.children){
           const p=state.places[b.value];
-          b.classList.toggle("selected",!!p && isChosen(p));
+          b.classList.toggle("selected",!!p && (state.mode==="both" ? inspected===Number(b.value) : isChosen(p)));
         }
         const row=picker.querySelector(".selected");
         picker.scrollTop=row ? row.offsetTop-(picker.clientHeight-row.offsetHeight)/2 : 0;
@@ -1335,8 +1341,16 @@
     };
     picker.onclick=e=>{
       const b=e.target.closest("button");
-      if(!b || !picker.contains(b) || !state || state.mode!=="nav" || state.armed)return;
+      if(!b || !picker.contains(b) || !state || page!==5 || picker.hidden)return;
       const p=state.places[Number(b.value)];
+      if(state.mode==="both"){
+        inspected=p ? Number(b.value) : -1;
+        picker.hidden=true;
+        layout();draw();
+        target.focus({preventScroll:true});
+        return;
+      }
+      if(state.mode!=="nav" || state.armed)return;
       picker.hidden=true;
       if(b.value==="clear")updateGoal(null);
       else if(p && p.name===b.textContent)updateGoal([p.x,p.y,p.yaw],p.name);
@@ -1418,8 +1432,9 @@
           chosen={...chosen,generation:s.generation};
         }
         state=s;
-        const names=JSON.stringify(s.places);
+        const names=JSON.stringify([s.mode,s.site,s.preview,s.places]);
         if(names!==cachedNames){
+          inspected=-1;
           cachedNames=names;picker.hidden=true;picker.replaceChildren();
           const addPlace=(name,value)=>{
             const b=document.createElement("button");
@@ -1428,7 +1443,7 @@
             picker.append(b);
           };
           s.places.forEach((p,i)=>addPlace(p.name,i));
-          addPlace("清除选点","clear");
+          addPlace(s.mode==="both" ? "清除高亮" : "清除选点","clear");
           if(chosen?.name){
             if(!s.places.some(isChosen))chosen=null;
           }
