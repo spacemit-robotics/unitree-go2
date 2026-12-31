@@ -229,6 +229,8 @@ if(BUILD_TESTING)
     ${CMAKE_CURRENT_SOURCE_DIR}/test/agent_dependencies_test.py)
   add_test(NAME go2_mapping COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/go2_mapping_test.py)
+  add_test(NAME go2_web_services COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/test/go2_web_services_test.py)
   add_test(NAME go2_web_teleop COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/test/web_teleop_test.py)
   set_tests_properties(go2_web_teleop PROPERTIES TIMEOUT 15)

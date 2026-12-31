@@ -174,7 +174,11 @@ sudo bin/go2-agent check --probe-planner
 
 Go2 目标已编入导航。新设备按[启动地图导航](../integrations/omni_agent/README.md#启动地图导航)准备模型、相机标定和地图。用遥控器让狗站稳，关闭 AI 和导航档，再单独启动 `saved_map`。只运行 `local` 无法按地名导航。
 
-[停止交互服务](#结束使用)后，替换 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成现场地图标识。这个字段只绑定地名表，地图由导航进程加载。`face_on_arrival` 中的地点到达后会转向标定朝向。
+通过[网页管理地图](usage.md#59-web-服务与地图可选)时，已配置 PCT 的设备可停服后在第 7 页点“地图管理”中的“选用”。网页会更新 `body.json` 的地图标识和地点表路径，保留其他配置。预览地图不会切换地点表。
+
+导入地图时，每个地图目录应使用唯一的地图标识。若多个可导航目录共用同一标识，或该标识已关联其他目录，网页会拒绝关联地点表。
+
+手动配置时，[停止交互服务](#结束使用)后，替换 `/etc/unitree-go2-agent/body.json` 中的 `navigation`。把 `office-1f` 换成现场地图标识。这个字段只绑定地名表，地图由导航进程加载。`face_on_arrival` 中的地点到达后会转向标定朝向。
 
 ```json
 {
@@ -185,6 +189,8 @@ Go2 目标已编入导航。新设备按[启动地图导航](../integrations/omn
   }
 }
 ```
+
+手动修改 `body.json` 后，如果使用网页管理，先确认导航、录制和建图均已结束，再执行 `sudo systemctl restart go2-web-services.service` 重新加载配置。到第 7 页“地图管理”核对已选地图。通过网页选用地图无需重启。
 
 在 `/opt/unitree-go2-agent` 执行 `sudo bin/go2-agent check`，通过后[启动服务](#日常启动)。标定时保留遥控权，无需解锁或切 AI 档。
 
@@ -202,7 +208,7 @@ sudo ./run.sh ctl place list
 | 核对坐标、朝向和直线距离 | `sudo ./run.sh ctl place list` |
 | 删除前台（按需） | `sudo ./run.sh ctl place rm 前台` |
 
-同名重标会覆盖旧位置。地名保存在 `/var/lib/unitree-go2-agent/places.json`，修改后无需重启。换地图时先备份，使用独立地名表重新标定。
+同一地图内重标同名地点会覆盖旧位置，修改后无需重启。地点表默认使用 `/var/lib/unitree-go2-agent/places.json`。网页选用新地图后，独立的地点表路径由 `navigation.places_file` 指定，地图与路径的对应关系保存在板端 `/etc/unitree-go2-agent/web-places.json`。备份时保留各图的地点表和关联文件。手动换图时也要同步切换地点表。
 
 **试走**。配好[大模型 API](#接入大模型)，遥控回到起点附近，确认路线空旷、定位稳定、旧目标已清除且没有其他程序发目标。按[交接控制权](#交接控制权)切到 AI 档，唤醒后说“去前台”。到达并停稳后，可再次唤醒说“去起点”。
 
