@@ -88,7 +88,7 @@ fi
 exec ros2 launch unitree_go2 go2.launch.py \
     local_config:="$local_config" \
     backend:=serial \
-    sbus:=true \
+    sbus:="${GO2_SBUS:-false}" \
     web:=true \
     web_port:=8082 \
     network_mode:="$network_mode" \

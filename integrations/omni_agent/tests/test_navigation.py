@@ -1062,6 +1062,25 @@ class AvailabilityTests(NavCase):
 
 
 class InterruptionTests(NavCase):
+    def test_tilt_protection_is_not_reported_as_remote_takeover(self):
+        self.navigating()
+        self.go2.fault("walking tilt exceeded |roll| 40 deg or |pitch| 60 deg")
+        self.advance(0.5)
+        record = self.body.get("n1")
+        self.assertEqual((record["state"], record["code"], record["halted"]), ("canceled", "ownership_lost", True))
+        self.assertIn("机身倾斜过大", record["message"])
+        self.assertNotIn("遥控", record["message"])
+        self.assertIsNone(self.navigator.goal)
+
+    def test_switching_to_stand_does_not_invent_a_remote_or_tilt(self):
+        self.navigating()
+        self.go2.set_mode("stand")
+        self.advance(0.5)
+        record = self.body.get("n1")
+        self.assertIn("失去导航控制权", record["message"])
+        self.assertNotIn("遥控", record["message"])
+        self.assertNotIn("倾斜", record["message"])
+
     def test_lease_expiry_while_navigating_asks_for_a_stop(self):
         self.navigating()
         self.renewing = False
@@ -1077,6 +1096,7 @@ class InterruptionTests(NavCase):
         self.advance(0.5)
         record = self.body.get("n1")
         self.assertEqual((record["state"], record["code"], record["halted"]), ("canceled", "ownership_lost", True))
+        self.assertIn("休眠或制动请求", record["message"])
         self.assertIsNone(self.navigator.goal)
         state = self.body.state()
         self.assertNotEqual(state["epoch"], epoch)

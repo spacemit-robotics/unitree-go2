@@ -69,7 +69,7 @@ FAILURES = {STUCK: ("no_progress", "卡住了，走不过去"), LOCALIZATION_LOS
             PLANNING_FAILED: ("planning_failed", "规划不出路")}
 # 别处结束这个动作的 code（取消、停止、租约、接管、VelocityRunner 的检查）→ 说明
 MESSAGES = {"brain_cancel": "取消了", "stop": "收到停止，停下了", "lease_expired": "大脑的租约过期，停下了",
-            "ownership_lost": "遥控抢回了控制，停下了", "go2_status_stale": "go2 的状态过期了",
+            "ownership_lost": "失去导航控制权，任务中断", "go2_status_stale": "go2 的状态过期了",
             "protective_crouch": "狗保护性蹲下了", "go2_feedback_invalid": "go2 的反馈不可用",
             "epoch_changed": "控制 epoch 变了", "walk_mode_lost": "走路档掉了", "heading_feedback_lost": "航向丢了",
             "walk_entry_timeout": "等不到进入走路档", "runner_state_lost": "动作状态丢了"}
@@ -517,7 +517,7 @@ class NavigateRunner(Seeker, VelocityRunner):
         service.gate.close('action_' + state)
         token = self.worker.clear()
         if message is None:
-            message = self._default_message(record, code)
+            message = self._default_message(record, code, service, now)
         track = self.tracks.get(record['action_key'])
         if track is None:   # 动作状态丢了：确认不了，照实结束
             self._end(record, service, state, code, now, message, token, fields)
@@ -596,8 +596,18 @@ class NavigateRunner(Seeker, VelocityRunner):
     def _say(track, text, detail=''):
         return f'去「{track["place"]}」：{text}' + (f'（{detail}）' if detail else '')
 
-    def _default_message(self, record, code):
+    def _default_message(self, record, code, service, now):
         place = record.get('place', '')
+        if code in ('ownership_lost', 'protective_crouch'):
+            status = service.link.status()
+            if service.ownership.fresh(status, now) and (status.protective_crouch or status.mode == 'passive'):
+                reason = service.ownership.reason(status).removeprefix('protective crouch complete; cause: ')
+                if reason.startswith('walking tilt exceeded'):
+                    return f'去「{place}」途中机身倾斜过大，触发保护，导航中断。请先检查机身。'
+                if reason == 'user requested passive':
+                    return f'去「{place}」途中收到休眠或制动请求，导航取消。'
+                if status.protective_crouch:
+                    return f'去「{place}」途中触发保护蹲下，导航中断。'
         if code == 'timeout':
             return f'去「{place}」：超过 {self.settings.max_duration_s:g} s 还没到'
         return f'去「{place}」：{MESSAGES.get(code, "停下了（" + code + "）")}'

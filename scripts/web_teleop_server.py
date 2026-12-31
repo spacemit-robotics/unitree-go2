@@ -58,6 +58,7 @@ MODES = {
 # final policy clamp again before constructing an observation.
 AXIS_LIMITS = (3.00, 1.00, 2.50)
 COMMAND_TIMEOUT = 0.30
+STOP_REPEATS = 3
 
 
 class CommandError(ValueError):
@@ -418,6 +419,7 @@ class Go2WebNode(Node):
         self._lock = threading.Lock()
         self._velocity = (0.0, 0.0, 0.0)
         self._velocity_at = 0.0
+        self._stop_repeats = 0
         self._lights = {
             "white_light_enabled": False,
             "white_light_available": False,
@@ -510,17 +512,23 @@ class Go2WebNode(Node):
     def publish_velocity(self, force: bool = False) -> None:
         with self._lock:
             age = time.monotonic() - self._velocity_at if self._velocity_at else None
-            velocity = self._velocity if age is not None and age <= COMMAND_TIMEOUT else (0.0, 0.0, 0.0)
-            navigation = self._navigation_enabled
-            ai_agent = self._ai_agent_enabled
-            following = self._lights["person_follow_enabled"]
+            alive = age is not None and age <= COMMAND_TIMEOUT
             web_control = not self.shared_control or self._lights["control_source"] != "sbus"
-        self.alive_pub.publish(Bool(data=age is not None and age <= COMMAND_TIMEOUT))
-        # During navigation / AI-agent, go2_node forwards the external
-        # `/cmd_vel` / `/cmd_vel_ai` stream to `/cmd_vel_direct`.  Suppress the
-        # web joystick stream so it cannot race the external command on the
-        # robot input topic.
-        if following or not web_control or ((navigation or ai_agent) and not force):
+            manual = not (self._navigation_enabled or self._ai_agent_enabled)
+            allowed = web_control and not self._lights["person_follow_enabled"] and (manual or force)
+            # Repeat the stop on timeout for best-effort subscribers. Keep the
+            # heartbeat independent so idle timers never refresh a velocity.
+            if not allowed:
+                self._stop_repeats = 0
+            elif alive or force:
+                self._stop_repeats = STOP_REPEATS
+            elif self._stop_repeats:
+                self._stop_repeats -= 1
+            else:
+                allowed = False
+            velocity = self._velocity if alive and not force else (0.0, 0.0, 0.0)
+        self.alive_pub.publish(Bool(data=alive))
+        if not allowed:
             return
         message = Twist()
         message.linear.x, message.linear.y, message.angular.z = velocity

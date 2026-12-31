@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import rclpy
 import yaml
+from geometry_msgs.msg import Twist
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from std_msgs.msg import Bool, Int32, String
 from unitree_go2.msg import AgentFollow, FollowVelocity
@@ -151,7 +152,7 @@ def check(node, executable, models, scenario, directory):
                   "person_follow/cmd_vel", "person_follow/navigation_busy", "person_follow/session_alive",
                   "person_follow/agent"):
         args.extend(["-r", f"/go2/{topic}:={prefix}{topic}"])
-    args.extend(["-r", f"/cmd_vel_direct:={prefix}direct"])
+    args.extend(["-r", f"/cmd_vel_direct:={prefix}direct", "-r", f"/cmd_vel_web:={prefix}web_velocity"])
     state = {}
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     node.create_subscription(String, prefix + "status", lambda m: state.update(json.loads(m.data)), qos)
@@ -178,6 +179,27 @@ def check(node, executable, models, scenario, directory):
         wait_for(result.done)
         assert result.result().accepted == accepted, result.result().message
 
+    def check_web_gate(allowed):
+        seen = []
+        subscriber = node.create_subscription(Twist, prefix + "direct", lambda m: seen.append(m.linear.x), 10)
+        publisher = node.create_publisher(Twist, prefix + "web_velocity", 1)
+        try:
+            wait_for(lambda: publisher.get_subscription_count() and node.count_publishers(prefix + "direct"))
+            command = Twist()
+            command.linear.x = 0.125
+            publisher.publish(command)
+            if allowed:
+                wait_for(lambda: 0.125 in seen)
+                publisher.publish(Twist())
+                wait_for(lambda: seen[-1] == 0.0)
+            else:
+                end = time.monotonic() + 0.25
+                wait_for(lambda: time.monotonic() >= end)
+                assert 0.125 not in seen, seen
+        finally:
+            node.destroy_publisher(publisher)
+            node.destroy_subscription(subscriber)
+
     def send_velocity(session, age_ns=0):
         message = FollowVelocity(start_ns=session)
         stamp = node.get_clock().now()
@@ -202,6 +224,8 @@ def check(node, executable, models, scenario, directory):
                  and health.get_subscription_count() and alive.get_subscription_count()
                  and slot.get_subscription_count() and commands.get_subscription_count(), timeout=15)
         assert state["backend"] == "mock"
+        if scenario == "navigation":
+            check_web_gate(True)
         if scenario == "agent":
             radio_alive = node.create_publisher(Bool, prefix + "sbus_alive", 1)
             selection = 6
@@ -214,6 +238,7 @@ def check(node, executable, models, scenario, directory):
             wait_for(lambda: state["sbus_slot"] == selection and state["control_source"] == "sbus"
                      and state["person_follow_ready"]
                      and grants.get_subscription_count())
+            check_web_gate(False)
             mode("ai_agent", radio)
             wait_for(lambda: state["mode"] == "walk" and state["ai_agent_enabled"], timeout=10)
             ticket = state["person_follow_ticket"]
@@ -365,10 +390,15 @@ def check(node, executable, models, scenario, directory):
             wait_for(lambda: not state["person_follow_navigation_busy"])
             enter(False)
             enter(True)
+            check_web_gate(False)
             mode("navigation")
             wait_for(lambda: state["navigation_enabled"] and not state["person_follow_preview"])
             assert not state["person_follow_enabled"]
+            check_web_gate(False)
             mode("person_follow_preview", accepted=False)
+            mode("ai_agent")
+            wait_for(lambda: state["ai_agent_enabled"] and not state["navigation_enabled"])
+            check_web_gate(False)
             return
         session = state["person_follow_start_ns"]
         # Cover both a negative web heartbeat and complete browser silence.

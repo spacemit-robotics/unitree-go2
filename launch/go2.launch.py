@@ -109,9 +109,6 @@ def _make_node(context):
         board_parameters["imu_device"] = imu_device
     elif board_profile == "legacy_usb" and imu_driver == "drv_spi_bmi270" and "imu_device" not in board_parameters:
         board_parameters["imu_device"] = "/dev/bmi270"
-    sbus_device = (
-        LaunchConfiguration("sbus_device").perform(context) or identity.get("sbus_device", profile["sbus_device"])
-    )
     # Leave shared/local YAML values intact unless the caller explicitly overrides them.
     # Only the serial backend opens motor devices; mock runs clear all approvals.
     sbus_enabled = LaunchConfiguration("sbus").perform(context).lower() in ("true", "1", "yes")
@@ -158,6 +155,9 @@ def _make_node(context):
         )
     ]
     if sbus_enabled:
+        sbus_device = LaunchConfiguration("sbus_device").perform(context) or identity.get(
+            "sbus_device", profile["sbus_device"]
+        )
         actions.append(
             Node(
                 package="unitree_go2",
@@ -170,7 +170,7 @@ def _make_node(context):
                     {
                         "device": sbus_device,
                         "person_follow_enabled": follow,
-                        "shared_control": sbus_enabled and web_enabled,
+                        "shared_control": web_enabled,
                         "connection_timeout_sec": ParameterValue(
                             LaunchConfiguration("sbus_connection_timeout_sec"), value_type=float
                         ),
@@ -247,7 +247,8 @@ def _make_node(context):
                 parameters=[
                     {
                         "web_port": int(LaunchConfiguration("web_port").perform(context)),
-                        "shared_control": sbus_enabled and web_enabled,
+                        # Keep web commands on the controller's guarded topics even without SBUS.
+                        "shared_control": True,
                         "person_follow_enabled": follow,
                         "web_root": str(Path(get_package_share_directory("unitree_go2")) / "web"),
                         "robot": ParameterValue(robot, value_type=str),

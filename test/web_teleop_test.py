@@ -51,12 +51,66 @@ namespace["math"] = math
 for item in tree.body:
     if isinstance(item, ast.Assign) and any(getattr(t, "id", "") == "AXIS_LIMITS" for t in item.targets):
         namespace["AXIS_LIMITS"] = ast.literal_eval(item.value)
+    if isinstance(item, ast.Assign) and getattr(item.targets[0], "id", "") in ("COMMAND_TIMEOUT", "STOP_REPEATS"):
+        namespace[item.targets[0].id] = ast.literal_eval(item.value)
     if isinstance(item, ast.FunctionDef) and item.name in ("finite", "parse_axes"):
         exec(compile(ast.Module(body=[item], type_ignores=[]), str(source), "exec"), namespace)
 for name in ("handler", "set_mode", "controller_ready", "update_lights", "follow_status", "follow_overlay",
-             "follow_video"):
+             "follow_video", "publish_velocity"):
     method = next(item for item in web_node.body if isinstance(item, ast.FunctionDef) and item.name == name)
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+
+
+class WebVelocityTests(unittest.TestCase):
+    def setUp(self):
+        self.node = SimpleNamespace(
+            _lock=threading.Lock(), _velocity_at=0.0, _velocity=(0.2, 0.0, 0.0), _stop_repeats=0,
+            _navigation_enabled=False, _ai_agent_enabled=False, shared_control=True,
+            _lights={"control_source": "web", "person_follow_enabled": False},
+            alive_pub=Mock(), velocity_pub=Mock(),
+        )
+
+    def tick(self, force=False):
+        with patch.dict(namespace, Bool=SimpleNamespace, Twist=Mock):
+            namespace["publish_velocity"](self.node, force)
+
+    def test_idle_keeps_heartbeat_and_disconnect_repeats_stop(self):
+        self.tick()
+        self.node.velocity_pub.publish.assert_not_called()
+        self.assertFalse(self.node.alive_pub.publish.call_args.args[0].data)
+        self.node._velocity_at = time.monotonic()
+        self.tick()
+        self.assertTrue(self.node.alive_pub.publish.call_args.args[0].data)
+        self.node._velocity_at -= 1
+        for _ in range(8):
+            self.tick()
+        messages = self.node.velocity_pub.publish.call_args_list
+        self.assertEqual([m.args[0].linear.x for m in messages], [0.2, 0.0, 0.0, 0.0])
+        self.assertEqual(self.node.alive_pub.publish.call_count, 10)
+        self.assertFalse(self.node.alive_pub.publish.call_args.args[0].data)
+        self.tick(force=True)
+        self.assertEqual(self.node.velocity_pub.publish.call_count, 5)
+        self.node._velocity_at = time.monotonic()
+        self.tick()
+        self.assertEqual(self.node.velocity_pub.publish.call_args.args[0].linear.x, 0.2)
+
+    def test_handoff_does_not_replay_timeout_or_override_another_owner(self):
+        self.node._velocity_at = time.monotonic()
+        self.tick()
+        self.node.velocity_pub.reset_mock()
+        self.node._navigation_enabled = True
+        self.tick()
+        self.node._navigation_enabled = False
+        self.node._velocity_at = 0.0
+        self.tick()
+        self.node._ai_agent_enabled = True
+        self.tick()
+        self.node._ai_agent_enabled = False
+        self.node._lights["person_follow_enabled"] = True
+        self.tick(force=True)
+        self.node._lights.update(person_follow_enabled=False, control_source="sbus")
+        self.tick(force=True)
+        self.node.velocity_pub.publish.assert_not_called()
 
 
 class ControllerReadyTests(unittest.TestCase):
