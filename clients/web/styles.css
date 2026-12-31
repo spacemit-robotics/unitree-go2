@@ -212,10 +212,14 @@ dialog::backdrop { background: rgba(4,9,12,.82); backdrop-filter: blur(8px); }
 #map-stage {color:var(--cyan);overflow-wrap:anywhere}
 #map-time {font-variant-numeric:tabular-nums;color:#d6eaf4}
 #map-progress {accent-color:var(--cyan);width:100%;height:10px}
-#map-task small,#map-name small {color:#9ab4c0;line-height:1.45}
+#map-task small {color:#9ab4c0;line-height:1.45}
 #map-task #map-count {font-variant-numeric:tabular-nums;color:#e0eff6}
-#map-name form {display:grid;gap:14px;max-width:min(78vw,330px)}
-#map-name input {background:#0c1c25;border:1px solid #41606d;border-radius:8px;color:white;font-size:16px;padding:10px;width:100%}
-#map-name form>div {display:flex;justify-content:flex-end;gap:8px}
-#map-name button[value=record] {background:var(--cyan);color:#06212c}
+#site-action {max-height:90dvh;overflow:auto}
+#site-action form {display:grid;gap:14px;font-size:16px;overflow-wrap:anywhere}
+#action-detail {color:#c7dbdf;line-height:1.55;font-size:14px}
+#site-action input {background:#0c1c25;border:1px solid #41606d;border-radius:8px;color:white;font-size:16px;padding:10px;width:100%;user-select:text}
+#site-action form>div {display:flex;gap:10px}
+#site-action button {flex:1;min-height:42px;font-size:14px}
+#action-accept {background:var(--cyan);color:#06212c}
+#action-accept.danger {background:var(--red);color:#26090d}
 #map-task[hidden] {display:none}

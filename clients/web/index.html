@@ -140,12 +140,15 @@
       </section>
     </main>
 
-    <dialog id="map-name">
-      <form method="dialog">
-        <b>新建地图</b>
-        <input maxlength="32" placeholder="输入地图名称" aria-label="地图名称" autocomplete="off" required>
-        <small>关闭跟随和相机预览，退出 AI 和导航档。录制时请手动走遍目标区域。</small>
-        <div><button value="cancel" formnovalidate>返回</button><button value="record">开始录制</button></div>
+    <dialog id="site-action" aria-labelledby="action-title" aria-describedby="action-detail">
+      <form>
+        <b id="action-title"></b>
+        <input maxlength="32" autocomplete="off" required pattern=".*\S.*" hidden disabled>
+        <small id="action-detail"></small>
+        <div>
+          <button id="action-back" type="button" autofocus>返回</button>
+          <button id="action-accept" type="submit"></button>
+        </div>
       </form>
     </dialog>
     <dialog id="site-dialog" aria-labelledby="list-title">

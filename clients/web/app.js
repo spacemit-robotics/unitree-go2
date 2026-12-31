@@ -1083,6 +1083,7 @@
     const box = $("#workspace"), app = $(".app"), note = $("#site-info");
     const canvas = $("#site-map"), ctx = canvas.getContext("2d"), eye = $("#left-eye img");
     const target = $("#target"), dialog = $("#site-dialog");
+    const actionDialog = $("#site-action"), actionInput = actionDialog.querySelector("input");
     const button = name => document.querySelector('[data-job="' + name + '"]');
     const root = location.protocol + "//" + location.hostname + ":8084";
     const labels = {off:"服务已停止", agent:"普通 Agent", both:"Agent + 导航", nav:"独立导航", mapping:"正在录制", building:"离线建图"};
@@ -1133,7 +1134,7 @@
       box.hidden = true;
       app.classList.remove("split","working");
       if (dialog.open) dialog.close();
-      if ($("#map-name").open) $("#map-name").close("cancel");
+      if (actionDialog.open) actionDialog.close();
       if (eye.src) URL.revokeObjectURL(eye.src);
       eye.removeAttribute("src"); eye.hidden = true;
       return cancellation;
@@ -1196,9 +1197,14 @@
         agentActive && s.agent?.latch?.latched===false ? "锁存已解除" : "解除锁存";
       const aiSelected=s.ai && !s.navigation, navSelected=s.navigation && !s.ai;
       const inGait=s.base==="walk";
+      const canSwitch=agentActive && s.agent_service==="active" && s.agent?.boot &&
+        s.agent.ready && s.agent.stopped && s.agent.active_actions?.length===0 && !s.armed &&
+        (s.mode==="agent" || ["idle","completed","failed"].includes(s.progress));
+      const pending=["activating","deactivating","transition","unknown"].includes(s.agent_service);
       for(const name of ["agent","both","nav"]){
         const running=s.mode===name;
-        button(name).textContent=labels[name]+(running ? (s.busy?" · 处理中":" · 运行中") : "");
+        const badge=s.busy || pending ? "处理中" : s.agent_service==="degraded" ? "异常" : "运行中";
+        button(name).textContent=labels[name]+(running ? " · "+badge : "");
       }
       const ready=s.sites?.some(m=>m.key===s.site && m.ready);
       const nav=s.mode==="nav" && page===5;
@@ -1213,15 +1219,18 @@
         const b=button(name);
         b.classList.toggle("selected",s.mode===name);
         b.disabled=!local() || !state || busy || s.busy ||
-          (["agent","both","nav","mapping"].includes(name) && s.mode!=="off") ||
-          (["agent","both"].includes(name) && !(aiSelected && inGait)) ||
+          (["nav","mapping"].includes(name) && (pending || s.mode!=="off")) ||
+          (["agent","both"].includes(name) && (pending || !aiSelected || !inGait ||
+            (s.mode!=="off" && (!canSwitch || s.mode===name)))) ||
           (name==="nav" && !(navSelected && inGait)) ||
           (name==="mapping" && (s.ai || s.navigation)) ||
           (["nav","both","places"].includes(name) && !ready) ||
           (name==="preview" && (!s.sites?.length || mapping || building)) ||
           (name==="screen" && !s.picture && !visual) ||
           (name==="save" && !mapping) || (name==="stop" && ["off","mapping","building"].includes(s.mode)) ||
-          (name==="unlock" && (unlocking || !agentActive || !s.agent?.latch?.latched)) || (name==="screen" && mapping) ||
+          (name==="stop" && agentActive && !s.agent?.boot) ||
+          (name==="unlock" && (unlocking || !agentActive || s.agent_service!=="active" || !s.agent?.latch?.latched)) ||
+          (name==="screen" && mapping) ||
           (name==="mark" && !(s.mode==="both" && s.stable));
       }
     }
@@ -1318,11 +1327,18 @@
       }catch{eye.hidden=true;}finally{pendingFrame=false;}
     }
     function serviceHint(s){
-      if(s.busy || s.message.includes("失败") || s.reason)return s.reason || s.message;
-      if(s.mode==="mapping" || s.mode==="building" || /建图完成|录制中断|录制结束|已取消建图|已选择导航地图/.test(s.message))return s.message;
+      if(s.busy || s.message.includes("失败") || s.message.includes("上次选用的地图不可用") || s.reason)return s.reason || s.message;
+      if(s.agent_service==="activating")return "Agent 正在启动，请等待模型加载";
+      if(["deactivating","transition"].includes(s.agent_service))return "正在同步 Agent 服务状态";
+      if(s.agent_service==="unknown")return "无法读取 Agent 服务状态，请检查系统服务";
+      if(s.agent_service==="degraded")return "Agent 组件异常，正在等待恢复，请检查服务状态";
+      if(s.mode==="off" && s.agent_service==="failed")return "Agent 已异常退出，请核对状态后重新启动";
+      if(s.mode==="mapping" || s.mode==="building" || /建图完成|录制中断|录制结束|已取消建图/.test(s.message) ||
+        (page===6 && s.message.includes("已选择导航地图")))return s.message;
       if(page===6 && s.mode==="off")return s.ai || s.navigation ?
         "建图前请先接管，退出 AI 和导航档并停稳" : "建图无需已有地图";
       if(s.mode==="off"){
+        if(s.preview && s.preview!==s.site)return "当前仅预览，请在第 7 页核对已选地图";
         if(!s.ai && !s.navigation)return "先在第 3 页选 AI 或导航档，再回第 6 页启动服务";
         if(s.base!=="walk")return "请等待档位生效";
         if(s.navigation)return s.site ? "导航档已选，可启动独立导航" : "请先在第 7 页选用可导航的地图";
@@ -1330,6 +1346,8 @@
       }
       if(s.mode==="nav")return s.navigation ?
         (s.stable?"核对现场后选点，确认出发":"等待稳定定位") : "导航服务运行中，控制已退出";
+      if(s.agent?.active_actions?.length || (s.mode==="both" && ["planning","global"].includes(s.progress)))
+        return "动作或导航执行中，结束并停稳后可切换";
       if(s.agent?.latch?.latched)return "锁存中，排除原因并确认可独立制动后再解锁";
       if(s.agent?.motion_ready)return "语音控制已就绪";
       return s.ai ? "正在检查 Agent 控制权和状态" : "服务已运行，请在第 3 页选 AI 档，无需重新启动";
@@ -1355,7 +1373,8 @@
         }
         const gear=s.ai?" · AI 档":s.navigation?" · 导航档":"";
         const lock=s.agent?.latch?.latched?" · 锁存中":"";
-        const siteName=s.sites.find(m=>m.key===s.preview)?.name || "";
+        const previewing=s.preview && s.preview!==s.site;
+        const siteName=(previewing?"预览 · ":"")+(s.sites.find(m=>m.key===s.preview)?.name || "");
         $("#site-title").textContent=labels[s.mode]+gear+lock+(s.recording || s.building ? " · "+(s.recording || s.building).name : siteName ? " · "+siteName : "");
         const currentInfo=s.mode==="mapping" ? s.tracking+" · "+s.frames+" 帧 · "+s.distance+" m" :
           ["nav","both"].includes(s.mode)?[s.localization,s.tracking,s.stable?"定位稳定":"请勿出发",s.progress].filter(Boolean).join(" · "):"";
@@ -1367,8 +1386,40 @@
         layout();report(e.message);
       }finally{polling=false;}
     }
-    async function action(name,fields={}){
-      if(busy || !shown() || !state)return;
+    // Android WebViews can silently reject native JavaScript dialogs.
+    $("#action-back").onclick=()=>actionDialog.close();
+    function ask(name,fields,title,detail,label,inputLabel=""){
+      const previous=state, request=requestId, goal=chosen;
+      const accept=$("#action-accept");
+      $("#action-title").textContent=title;
+      $("#action-detail").textContent=detail;
+      accept.textContent=label;
+      accept.classList.toggle("danger",name==="remove" || (name==="abort" && previous.mode==="building"));
+      actionInput.hidden=actionInput.disabled=!inputLabel;
+      actionInput.placeholder="输入"+inputLabel;
+      actionInput.setAttribute("aria-label",inputLabel);
+      actionInput.value="";
+      actionDialog.querySelector("form").onsubmit=event=>{
+        event.preventDefault();
+        if(!actionDialog.open)return;
+        actionDialog.close();
+        // Polling continues while the dialog is open. Never confirm a replacement task or target.
+        if(request!==requestId || !shown())return;
+        if(!state || state.mode!==previous.mode || state.site!==previous.site ||
+           state.agent?.boot!==previous.agent?.boot ||
+           state.new_map!==previous.new_map || state.building?.key!==previous.building?.key ||
+           (name==="goal" && chosen!==goal)){
+          report("任务或目标已变化，请重新选择");
+          return;
+        }
+        if(inputLabel)fields.name=actionInput.value.trim();
+        run(name,fields,true);
+      };
+      actionDialog.showModal();
+      if(inputLabel)actionInput.focus();
+    }
+    async function action(name,fields={},confirmed=false){
+      if(busy || actionDialog.open || !shown() || !state)return;
       const s=state;
       if(name==="screen" || name==="exit"){
         stop();expanded=name==="screen";layout();return;
@@ -1381,21 +1432,27 @@
       if(!controlEnabled())throw Error("请先确认本机网页已连接并持有遥控权");
       if(s.busy)throw Error("请等待上一项操作结束");
       if(["agent","nav","both","mapping","unlock","goal","walk"].includes(name) && (heldKeys.size || axes.some(v=>v!==0)))throw Error("请先松开摇杆和方向键");
-      if(name==="mapping" && !fields.name){
-        const d=$("#map-name"), input=d.querySelector("input");
-        input.value=""; d.returnValue="";
-        d.onclose=()=>{
-          if(d.returnValue==="record" && input.value.trim())run("mapping",{name:input.value.trim()});
-        };
-        d.showModal();input.focus();return;
+      if(["nav","both"].includes(name))fields={...fields,site:s.site};
+      if(["agent","both"].includes(s.mode) && ["agent","both","stop","unlock","mark","remove"].includes(name)){
+        if(!s.agent?.boot)throw Error("请等待 Agent 状态同步");
+        fields={...fields,agent_boot:s.agent.boot,from_mode:s.mode};
       }
-      if(["rename","mark"].includes(name)){
-        fields.name=prompt(name==="mark"?"在当前位置标记地点":"地图名称");
-        if(!fields.name)return;
+      if(!confirmed){
+        if(name==="mapping")return ask(name,fields,"新建地图",
+          "关闭跟随和相机预览，退出 AI 和导航档。录制时请手动走遍目标区域。","开始录制","地图名称");
+        if(name==="rename")return ask(name,fields,"修改地图名称","输入新的地图名称，最多 32 个字。","保存名称","地图名称");
+        if(name==="mark")return ask(name,fields,"在当前位置标记地点","请确认定位稳定，机器狗已停稳。","标记地点","地点名称");
+        if(name==="remove")return ask(name,fields,"删除地点","从当前地图删除「"+fields.name+"」？","确认删除");
+        if(name==="abort" && s.mode==="building")return ask(name,fields,"取消建图",
+          "停止本次建图并保留录像，稍后可在地图管理中重新建图。","确认取消建图");
+        if(name==="abort" || name==="save"){
+          const save=name==="save";
+          return ask(name,fields,save?"停止并建图":"只保存录像",
+            "请确认机器狗已停稳，摇杆回中，跟随、AI 和导航档均已关闭。"+
+            (save?"结束录制后将在后台建图。":"结束录制后保留录像，稍后可再建图。"),
+            save?"停止并建图":"只保存录像");
+        }
       }
-      if(name==="remove" && !confirm("删除当前地图的「"+fields.name+"」地点？"))return;
-      if(name==="abort" && !confirm(s.mode==="building"?"取消本次建图？录像会保留，可稍后重试。":"已停稳，结束录制并保留录像，稍后再建图？"))return;
-      if(name==="save" && !confirm("已停稳？将结束录制并在后台生成导航地图。"))return;
       if(name==="unlock"){
         if(unlocking || page!==5 || !["agent","both"].includes(s.mode) || !s.agent?.latch?.latched)return;
         if(s.navigation || !!s.agent.owned!==!!s.ai)throw Error("请先退出导航档并等控制权稳定");
@@ -1407,14 +1464,16 @@
       }
       if(name==="walk"){
         if(s.base!=="stand" || s.ai || s.navigation)throw Error("请先手动站稳并退出其他档位");
-        if(!confirm("确认已站稳、场地清空且能独立急停？进入平地行走，使用原摇杆手动建图。"))return;
+        if(!confirmed)return ask(name,fields,"平地遥控",
+          "确认已站稳、场地清空且能独立急停。进入平地行走后，使用原摇杆手动建图。","进入平地遥控");
         stop();document.querySelector('[data-mode="walk"]').click();
         return;
       }
       if(name==="goal"){
         if(!chosen || !s.stable || s.generation!==chosen.generation || !s.position)throw Error("先核对位置并重新选点");
         if(!s.navigation || s.ai || s.base!=="walk")throw Error("请先在第 3 页选导航档并重新核对位置");
-        if(!confirm("实机将移动至 ("+chosen.xyz[0].toFixed(2)+", "+chosen.xyz[1].toFixed(2)+")。请确认地图与现场一致、路径清空、有人可独立急停。"))return;
+        if(!confirmed)return ask(name,fields,"确认导航目标",
+          "实机将移动至 ("+chosen.xyz[0].toFixed(2)+", "+chosen.xyz[1].toFixed(2)+")。请确认地图与现场一致、路径清空、有人可独立急停。","确认出发");
         fields={goal:chosen.xyz,site:chosen.site,generation:chosen.generation,confirmed:true};
       }
       busy=true;layout();report(name==="unlock"?"正在解除 Agent 锁存…":"请求已提交…",600);
@@ -1430,6 +1489,7 @@
             const fresh=await call("status");
             if(seq!==requestId || !shown())return;
             if(fresh.busy)continue;
+            if(fresh.agent?.boot!==fields.agent_boot)throw Error("Agent 已变化，请重新核对锁存状态");
             state=fresh;
             if(fresh.agent?.latch?.latched===false)report(fresh.ai?"Agent 锁存已解除，请核对语音控制状态":"锁存已解除，请在第 3 页选 AI 档");
             else report(fresh.message?.includes("失败") ? fresh.message : "未解除锁存，请核对 Agent 状态");
@@ -1475,7 +1535,10 @@
     $("#list-close").onclick=()=>dialog.close();
     document.querySelectorAll("[data-job]").forEach(b=>b.onclick=()=>run(b.dataset.job));
     document.addEventListener("visibilitychange",()=>{
-      if(document.hidden)cancelGoal();
+      if(document.hidden){
+        if(actionDialog.open)actionDialog.close();
+        cancelGoal();
+      }
     });
     let beating=false;
     window.setInterval(async()=>{

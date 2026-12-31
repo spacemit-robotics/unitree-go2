@@ -791,19 +791,28 @@ ros2 topic hz /joint_states
 
 将 `robot`、`domain` 对应到 `robot.yaml` 的 `id`、`ros_domain_id`，`serial` 填本机 `/proc/device-tree/serial-number` 去掉末尾空字符后的值。按本机目录和实际高度调整路径及 `body_height`。建图和导航需要在 `root/config/` 放置相机配置、标定和 `stereo_navigation.yaml`，并准备配套的视觉模型。普通 Agent 无需地图。可用 `default` 指定已有地图目录名。
 
-在应用仓库根目录安装服务，启动前确认程序路径与服务文件中的 `ExecStart` 一致。
+在应用仓库根目录安装并启用第 6、7 页的管理服务。先确认程序路径与服务文件中的 `ExecStart` 一致。缺少 `web-navigation.json` 时，systemd 会跳过启动。
 
 ```bash
 sudo install -m 644 config/systemd/go2-web-services.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl start go2-web-services.service
+sudo systemctl enable --now go2-web-services.service
+systemctl is-enabled go2-web-services.service
+systemctl is-active go2-web-services.service
 ```
 
-从本机遥控网页第 3 页选择运控档位，第 6 页启动服务。同一时间只运行一种双目任务。未设置默认地图时，请先在第 7 页选用与现场一致的地图，再启动独立导航或 Agent + 导航。
+最后两条命令应分别输出 `enabled` 和 `active`。下次开机后可再次执行这两条命令检查。管理服务不会自行启动 Agent、导航、录制或建图。Agent 的独立自启设置仍然生效。
+
+管理服务异常退出后，systemd 会在 5 秒后重试，60 秒内最多启动 5 次。达到上限时，用 `sudo journalctl -b -u go2-web-services.service` 查看日志。修复后执行 `sudo systemctl reset-failed go2-web-services.service` 和 `sudo systemctl start go2-web-services.service`。中断的任务不会自动续跑。
+
+从本机遥控网页第 3 页选择运控档位，第 6 页启动服务。同一时间只运行一种双目任务。首次使用且未设置默认地图时，请先在第 7 页选用与现场一致的地图，再启动独立导航或 Agent + 导航。
 
 - 先站稳、清空场地并确认可独立急停。第 3 页切档会进入行走模式，松开摇杆并保持静止。选 AI 档后到第 6 页启动普通 Agent 或 Agent + 导航，语音服务就绪后可能执行动作。如有锁存，请先排除原因，再由操作员手动解除。独立导航先在第 3 页选导航档，回第 6 页启动独立导航，核对地图、朝向、定位和现场，点选目标并确认出发。停止服务前先接管、退出对应档位并停稳。保持本页前台。取消或中断后先接管、停稳并停止服务，再重新发起。
+- 第 6 页会识别开机自启、命令行和网页启动的同一套 Agent。已在 AI 档时，等动作和导航结束、机器狗停稳，点“Agent + 导航”可加开导航，点“普通 Agent”可关闭导航。切换保留语音服务和锁存状态。退出 AI 档并交还控制权后，点“停止服务”会同时停止当前 Agent 和网页启动的导航，不改变开机自启设置。切换到独立导航前先停止 Agent，再到第 3 页选导航档。
 - 第 7 页退出 AI 和导航档、停止其他相机任务，点“开始录制”并命名。等 VIO 稳定，在站稳、可独立制动时点“平地遥控”，手动走过目标区域并尽量形成回环。摇杆回中停稳，点“停止并建图”。录制过程中留意剩余空间。仅保存时点“只保存录像”，稍后在“地图管理”中点“从录像建图”。
-- 建图期间可离开网页，保持板卡通电。页面显示当前阶段、耗时和可获取的帧进度。取消或失败后可在“地图管理”从保留的录像重试。完成后预览并选用，再到第 6 页启动独立导航，等待稳定定位。Agent 导航还需要当前地图配套的地点表。地点编辑需 Agent + 导航已定位且已交还控制权。
+- 建图期间可离开网页，保持板卡通电。页面显示当前阶段、耗时和可获取的帧进度。取消或失败后可在“地图管理”从保留的录像重试。完成后预览并选用，再到第 6 页启动独立导航，等待稳定定位。使用语音导航前，按下方步骤关联地点表。
+- 第 7 页切图前，接管机器狗，退出 AI 和导航档，停稳并停止 Agent 和导航服务。在“地图管理”点“选用”。使用 PCT 的 Agent 会随选图切换地点表。首次选用新图会创建空表，回到旧图会恢复该图的地点。预览、改名和建图完成都不会切换地点表。网页服务重启后优先恢复上次关联的地图。仅配置本地语音且导航后端为 `none` 时，仍可使用独立导航。
+- 在第 6 页启动“Agent + 导航”，等稳定定位。手动接管后保持导航服务运行，在实际位置停稳至少 2 秒，再到第 7 页标记地点。不同地图的同名地点相互独立。
 - 建图依赖支持 `offline_pgo_mapping_launch.py` 的 SDK 和 FFmpeg。可用 `web-navigation.json` 的 `mapping_sdk` 和 `mapping_models` 分别指定独立的 SDK 安装前缀和模型目录。录制与旧图沿用 `sdk`，离线计算和新图导航使用 `mapping_sdk`。场地和录像分别放在 `root/maps/` 和 `root/recordings/`。
 
 ## 6. 常见问题

@@ -2,15 +2,21 @@
 Description=Go2 web navigation and mapping
 After=go2.service
 ConditionPathExists=/etc/unitree-go2/web-navigation.json
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
 [Service]
 Type=simple
 Environment=HOME=/root ROS_LOG_DIR=/var/log/go2-web-services
 LogsDirectory=go2-web-services
 WorkingDirectory=/var/log/go2-web-services
 ExecStart=/opt/unitree-go2-agent/lib/unitree_go2/go2_web_services.sh
+Restart=on-failure
+RestartSec=5s
 CPUAffinity=6 7
 KillMode=mixed
 TimeoutStopSec=420
 UMask=0077
+
 [Install]
 WantedBy=multi-user.target
