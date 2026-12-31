@@ -445,13 +445,13 @@ Android 手机可[下载并安装 Go2 SDK 1.2](https://archive.spacemit.com/ros2
 **Android 手机开热点**时，按 5.4 节将板子连接到手机热点。以 Wi-Fi 模式启动 Go2，再在开热点的手机上打开 App。App 会监听 UDP 端口 38082，自动发现并验证板端服务。若未发现机器狗，点“设置地址”，输入板子在手机热点中的 IPv4 地址，再点“连接”。默认端口为 `8082`。
 
 网页中的“打开摄像头”按钮用于预览。
-未连接 SBUS 或接收串口暂不可用时，遥控器节点保持等待并自动重试，网页控制可继续使用。
+默认只启动网页遥控，SBUS 遥控器不能接管或急停。需要使用遥控器时，按下文“遥控器”一节启用 SBUS。
 
 首次连接后，先确认右上角选中的是目标机器狗。网页能打开表示网页服务可访问，主控是否就绪还需结合连接提示和启动终端日志判断。
 
 网页操作按以下顺序进行：
 
-1. 需要网页控制时，将遥控器置于网页控制档，或关闭遥控器并等待控制权移交。
+1. 已启用 SBUS 时，将遥控器置于网页控制档，或关闭遥控器并等待控制权移交。
 2. 使用“站立”“蹲下”控制固定姿态；要使用摇杆，先在第 1 页选择“平地行走”或“综合地形”，也可在第 3 页选择“SuperMimic”。左摇杆控制前后与横移，右摇杆控制转向。
 3. 松开摇杆后速度指令回零，当前运动模式仍然保留。需要休息时使用“正常休眠”，程序完成当前动作的退出流程后蹲下并进入被动。
 4. 需要立即中断当前动作时使用“紧急制动”，程序跳过动作退出流程，直接进入蹲下和被动流程。
@@ -575,14 +575,23 @@ systemctl enable --now go2.service
 
 使用标准接线的 K3 CoM260 定制底板可选用下列一个配置。停止服务后，将 `config/systemd/` 中与 `robot.board_profile` 一致的文件安装为 `/etc/systemd/system/go2.service.d/affinity.conf`。USB 方案保持默认设置。
 
-两套配置都使用 `CPUAffinity=3` 和 `AllowedCPUs=3 6-7`。实时运控、电机、IMU 采集和 SBUS 保留在 CPU3。三个 ROS 2 执行线程及其行走策略回调与网页共享 CPU6、7。通过 `GO2_EXECUTOR_CPU` 和 `GO2_WEB_CPUS` 分别指定执行器与网页的核号列表。
+两套配置都使用 `CPUAffinity=3` 和 `AllowedCPUs=3 6-7`。实时运控、电机和 IMU 采集保留在 CPU3。启用 SBUS 时，其节点也运行在 CPU3。三个 ROS 2 执行线程及其行走策略回调与网页共享 CPU6、7。通过 `GO2_EXECUTOR_CPU` 和 `GO2_WEB_CPUS` 分别指定执行器与网页的核号列表。
 
 | 配置文件 | 电机通信方式 | 实时轮转优先级 |
 | --- | --- | --- |
 | `new_bigcore.conf` | 大核直连 UART | 运控 RR9，电机线程 RR10 |
 | `new_smallcore.conf` | 小核 RPMsg | 运控 RR9，收包线程 `vq0` RR8 |
 
-中断绑定范围包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。要取消配置，先停止服务，再移除 `affinity.conf`。修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
+中断绑定范围包括检测到的共享 USB2 控制器。启动时核对中断是否生效，停止时尝试恢复原设置。
+
+原生串口大核配置（`new_bigcore`）默认将共享 USB2 中断放在运控核。确认该控制器未连接运控设备后，可在 `/etc/systemd/system/go2.service.d/usb-irq.conf` 中单独设置：
+
+```ini
+[Service]
+Environment=GO2_USB_IRQ_CPUS=6-7
+```
+
+单个中断可能只落在 CPU6、7 中的一个核上。电机串口和 IMU 仍使用原来的核。要恢复 USB 中断的默认配置，只需移除 `usb-irq.conf`。要取消整套绑核，再移除 `affinity.conf`。修改前先停服，修改后执行 `systemctl daemon-reload`，摆好 Pose A，再启动服务。
 
 跟随默认可用。使用绑核配置时，服务用 `systemd-run` 将跟随会话单独放入 `go2-person-follow.scope`，相机和推理进程按需启动。停止 `go2.service` 时该 scope 一起停止。不需要跟随时，可新建 `/etc/systemd/system/go2.service.d/follow.conf` 将其关闭。
 
@@ -648,6 +657,11 @@ Environment=GO2_PERSON_FOLLOW=false
    随后即可断开串口，用网页或 App 控制。
 
 ### 5.5 遥控器
+
+手动启动时，在 `bash application/ros2/unitree-go2/scripts/start-go2.sh` 前加 `GO2_SBUS=true`。
+使用自启服务时，执行 `sudo systemctl edit go2.service`，在 `[Service]` 段添加 `Environment=GO2_SBUS=true`。
+删除这行即可恢复默认设置。服务配置在下次启动时生效，启动前先摆好 Pose A，确认遥控器回中。
+启用后，接收串口暂不可用时节点会自动重试。
 
 左摇杆控制前后和横移，右摇杆左右控制转向。
 B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：
@@ -831,7 +845,7 @@ systemctl is-active go2-web-services.service
 
 ### 6.4 网页打不开或遥控输入未生效
 
-网页先用板端实际 IP 和端口 8082 访问，检查手机与板子是否处于可互通的网络；主机名发现还需 Avahi 正常运行。遥控器检查实际接收设备、接收机供电及通道映射：定制底板默认 `/dev/ttyS7`，普通开发板 USB 方案默认 `/dev/ttyS5`，设置了 `robot.sbus_device` 时以本机配置为准。B 暗、F 中、E 低时由网页控制。
+网页先用板端实际 IP 和端口 8082 访问，检查手机与板子是否处于可互通的网络；主机名发现还需 Avahi 正常运行。遥控器先确认已启用 SBUS，再检查实际接收设备、接收机供电及通道映射：定制底板默认 `/dev/ttyS7`，普通开发板 USB 方案默认 `/dev/ttyS5`，设置了 `robot.sbus_device` 时以本机配置为准。B 暗、F 中、E 低时由网页控制。
 
 定制底板的状态灯绿色对应被动或固定姿态模式，橙色对应策略模式；红色表示启动姿态、IMU、输入连接或全部电机反馈等检查发现异常。结合 `/go2/status` 的 `light_fault` 和 `reason` 定位原因，灯色本身不表示某个具体关节的状态。
 

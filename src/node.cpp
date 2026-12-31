@@ -500,8 +500,7 @@ Node::Node() : rclcpp::Node("go2") {
                     } else if (std::string_view(source) == "web" && (input_source_ == "web" || input_source_ == "any")) {
                         if (automatic && !follow_preview_.load())
                             throw std::runtime_error("请先打开跟随画面");
-                        if ((automatic || !follow_preview_.load()) &&
-                            (!web_alive_ || seconds(SteadyClock::now() - web_report_at_) > .30))
+                        if ((automatic || !follow_preview_.load()) && SteadyClock::now() > web_valid_until_.load())
                             throw std::runtime_error("网页控制未连接，请重试");
                         if (automatic) follow_source = FollowSource::kWeb;
                     } else {
@@ -630,9 +629,7 @@ Node::Node() : rclcpp::Node("go2") {
         });
     web_alive_sub_ = create_subscription<std_msgs::msg::Bool>("/go2/web_alive", 1,
         [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
-            const std::lock_guard<std::mutex> control_lock(control_input_mutex_);
-            web_alive_ = msg->data;
-            web_report_at_ = SteadyClock::now();
+            web_valid_until_.store(msg->data ? SteadyClock::now() + std::chrono::milliseconds(300) : TimePoint{});
         });
     white_light_service_ = create_service<std_srvs::srv::Trigger>("/go2/toggle_white_light",
         [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
@@ -743,7 +740,7 @@ void Node::update_lights() {
     const auto state = hardware_->read();
     const auto now = SteadyClock::now();
     const bool sbus = sbus_alive_ && seconds(now - sbus_report_at_) <= .30;
-    const bool web = web_alive_ && seconds(now - web_report_at_) <= .30;
+    const bool web = now <= web_valid_until_.load();
     const bool input = input_source_ == "none" || (rc_control_.load() ? sbus : web);
     const auto light = status_light_state(controller_->status().mode, state, now, input,
         light_imu_timeout_, light_motor_timeout_);

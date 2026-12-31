@@ -27,7 +27,7 @@ bash application/ros2/unitree-go2/scripts/start-go2.sh
 在右上角选择机器狗。也可使用 `http://板端IP:8082/` 访问。
 Android 手机可[下载并安装 Go2 App](https://archive.spacemit.com/ros2/prebuilt/unitree-go2/go2-web.apk)。
 网页中的“打开摄像头”按钮用于预览。
-未连接 SBUS 或接收串口暂不可用时，遥控器节点保持等待并自动重试，网页控制可继续使用。
+默认只启动网页遥控，SBUS 遥控器不能接管或急停。需要使用遥控器时，按下文“遥控器”一节启用 SBUS。
 
 停止时先让机器狗蹲下，再在启动终端按 `Ctrl+C`。
 
@@ -134,6 +134,11 @@ systemctl enable --now go2.service
    随后即可断开串口，用网页或 App 控制。
 
 ## 遥控器
+
+手动启动时，在 `bash application/ros2/unitree-go2/scripts/start-go2.sh` 前加 `GO2_SBUS=true`。
+使用自启服务时，执行 `sudo systemctl edit go2.service`，在 `[Service]` 段添加 `Environment=GO2_SBUS=true`。
+删除这行即可恢复默认设置。服务配置在下次启动时生效，启动前先摆好 Pose A，确认遥控器回中。
+启用后，接收串口暂不可用时节点会自动重试。
 
 左摇杆控制前后和横移，右摇杆左右控制转向。
 B 保持暗，使用 F、E 选择常用模式；H 置中后按 C 进入：

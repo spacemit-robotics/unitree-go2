@@ -50,8 +50,9 @@ class Node final : public rclcpp::Node {
     std::unique_ptr<led_dev, decltype(&led_free)> leds_{nullptr, led_free};
     std::string input_source_, light_fault_;
     StatusLight status_light_{StatusLight::kGreen};
-    bool white_light_enabled_{false}, sbus_alive_{false}, web_alive_{false};
-    TimePoint sbus_report_at_{}, web_report_at_{};
+    bool white_light_enabled_{false}, sbus_alive_{false};
+    TimePoint sbus_report_at_{};
+    std::atomic<TimePoint> web_valid_until_{TimePoint{}};
     double light_imu_timeout_{.30}, light_motor_timeout_{.30};
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sbus_alive_sub_, web_alive_sub_;
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr sbus_slot_sub_;

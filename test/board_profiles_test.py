@@ -295,6 +295,13 @@ with patch.dict(os.environ, GO2_WEB_CPUS="6 --all-tasks"):
         node_prefixes()
 
 
+# Web-only startup still routes commands through the controller's input arbitration.
+web_only = evaluate(launch_context(web="true", local_config=str(root / "missing")))
+assert len(web_only) == 2 and web_only[0]["teleop_source"] == "web"
+assert web_only[1]["shared_control"] is True
+assert legacy[1]["shared_control"] and legacy[2]["shared_control"]
+assert not resolve(web="false")[1]["shared_control"]
+
 # The status light follows the selected input, rather than zero Twist messages.
 for sbus, web, source in (("true", "false", "sbus"), ("false", "true", "web"),
                           ("true", "true", "any"), ("false", "false", "none")):
@@ -333,14 +340,18 @@ with tempfile.TemporaryDirectory() as temp:
     mailbox.mkdir(parents=True)
     (mailbox / "phandle").write_bytes(bytes.fromhex("00000001"))
     labels = ["ttyS7", "d4040800.spi", "ttyS8", "ttyS3", "ttyS5", "ttyS6", "cac91000.mailbox4"]
-    (affinity.PROC / "interrupts").write_text("".join(f"{i}: 0 {name}\n" for i, name in enumerate(labels, 1)))
+    interrupts = [f"{i}: 0 {name}\n" for i, name in enumerate(labels, 1)]
     for i in range(1, 8):
         directory = affinity.PROC / "irq" / str(i)
         directory.mkdir(parents=True)
         (directory / "smp_affinity_list").write_text("0-7\n")
         (directory / "effective_affinity_list").symlink_to("smp_affinity_list")
     config = base / "robot.yaml"
-    for profile, expected in (("new_bigcore", range(1, 7)), ("new_smallcore", (1, 2, 7))):
+    for profile, sbus, expected in (
+        ("new_bigcore", False, range(2, 7)), ("new_smallcore", False, (2, 7)),
+        ("new_bigcore", True, range(1, 7)), ("new_smallcore", True, (1, 2, 7)),
+    ):
+        (affinity.PROC / "interrupts").write_text("".join(interrupts if sbus else interrupts[1:]))
         lines = (root / "config/systemd" / f"{profile}.conf").read_text().splitlines()
         assert "CPUAffinity=3" in lines and "AllowedCPUs=3 6-7" in lines
         env = {}
@@ -361,6 +372,8 @@ with tempfile.TemporaryDirectory() as temp:
             assert "--property=AllowedCPUs=0-2,4-5,8-11" in command
             assert command[-4:] == ["--", "taskset", "-c", "0,1,5"]
         config.write_text(f"robot:\n  board_profile: {profile}\n")
+        if sbus:
+            env["GO2_SBUS"] = "true"
         with patch.object(affinity, "os") as sched:
             sched.environ = env
             sched.getenv.return_value = str(config)
@@ -375,7 +388,7 @@ with tempfile.TemporaryDirectory() as temp:
                 assert path.read_text().strip() == ("3" if i in expected else "0-7")
             if profile == "new_smallcore":
                 sched.sched_setscheduler.assert_called_once_with(123, os.SCHED_RR, os.sched_param(8))
-                assert affinity.RX_CPU.read_text().strip() == "3"
+                assert affinity.RX_CPU.read_text().strip() == ("3" if sbus else "-1")
             else:
                 sched.sched_setaffinity.assert_not_called()
             affinity.restore()
@@ -385,3 +398,46 @@ with tempfile.TemporaryDirectory() as temp:
             assert affinity.RX_CPU.read_text().strip() == "-1"
             assert all(p.read_text().strip() == "0-7" for p in affinity.PROC.glob("irq/*/smp_affinity_list"))
             assert not affinity.STATE.exists()
+
+    # The accessory USB mask only applies to the native UART profile. Simulate
+    # a controller that accepts 6-7 but delivers all interrupts to CPU6.
+    hub = affinity.SYS / "devices/c0a00000.usb2/usb1"
+    hub.mkdir(parents=True)
+    (hub / "speed").write_text("480")
+    usb = affinity.SYS / "bus/usb/devices"
+    usb.mkdir(parents=True)
+    (usb / "usb1").symlink_to(hub)
+    with (affinity.PROC / "interrupts").open("a") as interrupts:
+        interrupts.write("8: 0 xhci-hcd:usb1\n")
+    irq = affinity.PROC / "irq/8"
+    irq.mkdir()
+    mask = irq / "smp_affinity_list"
+    mask.write_text("0-7")
+    effective = irq / "effective_affinity_list"
+    effective.write_text("6")
+    config.write_text("robot:\n  board_profile: new_bigcore\n")
+    with patch.dict(os.environ, GO2_LOCAL_CONFIG=str(config), GO2_CONTROL_CPU="3", GO2_SBUS="true",
+                    GO2_USB_IRQ_CPUS="6-7"):
+        affinity.apply("new_bigcore")
+        assert mask.read_text().strip() == "6-7"
+        assert all((affinity.PROC / "irq" / str(i) / "smp_affinity_list").read_text().strip() == "3"
+                   for i in range(1, 7))
+        affinity.restore()
+        assert mask.read_text().strip() == "0-7"
+        effective.write_text("2")
+        with TestCase().assertRaisesRegex(ValueError, "IRQ 8"):
+            affinity.apply("new_bigcore")
+        affinity.restore()
+        assert all(p.read_text().strip() == "0-7" for p in affinity.PROC.glob("irq/*/smp_affinity_list"))
+
+    # Web-only startup: the USB controller can route to CPU7 without claiming the SBUS port.
+    effective.write_text("7")
+    with patch.dict(os.environ, GO2_LOCAL_CONFIG=str(config), GO2_CONTROL_CPU="3", GO2_SBUS="false",
+                    GO2_USB_IRQ_CPUS="6-7"):
+        affinity.apply("new_bigcore")
+        assert mask.read_text().strip() == "6-7"
+        assert (affinity.PROC / "irq/1/smp_affinity_list").read_text().strip() == "0-7"
+        assert all((affinity.PROC / "irq" / str(i) / "smp_affinity_list").read_text().strip() == "3"
+                   for i in range(2, 7))
+        affinity.restore()
+        assert mask.read_text().strip() == "0-7"

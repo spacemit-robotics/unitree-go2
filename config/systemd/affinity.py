@@ -66,8 +66,10 @@ def irq_map():
     return result
 
 
-def targets(small):
-    labels = {"ttyS7", "d4040800.spi"}
+def targets(small, sbus):
+    labels = {"d4040800.spi"}
+    if sbus:
+        labels.add("ttyS7")
     labels.update({mailbox_action()} if small else {"ttyS3", "ttyS5", "ttyS6", "ttyS8"})
     for hub in (SYS / "bus/usb/devices").glob("usb*"):
         if "c0a00000.usb2" in hub.resolve().parts and (hub / "speed").read_text().strip() == "480":
@@ -96,7 +98,8 @@ def restore():
     current = irq_map()
     for irq, (name, previous) in state["irqs"].items():
         path = PROC / "irq" / irq / "smp_affinity_list"
-        if current.get(irq) == name and path.read_text().strip() == cpu and previous != cpu:
+        assigned = state.get("usb_cpus", cpu) if name.startswith("xhci-hcd:") else cpu
+        if current.get(irq) == name and path.read_text().strip() == assigned and previous != assigned:
             path.write_text(previous + "\n")
     if "rx" in state and RX_CPU.exists() and RX_CPU.read_text().strip() == cpu:
         RX_CPU.write_text(state["rx"] + "\n")
@@ -108,11 +111,16 @@ def apply(profile):
     if yaml.safe_load(config.read_text())["robot"].get("board_profile") != profile:
         raise ValueError(f"{profile} affinity does not match {config}")
     cpu = str(int(os.environ["GO2_CONTROL_CPU"]))
+    # Native motor UARTs and the IMU do not share this accessory USB controller.
+    usb_cpus = os.environ.get("GO2_USB_IRQ_CPUS", cpu) if profile == "new_bigcore" else cpu
+    if usb_cpus not in (cpu, "6", "7", "6-7"):
+        raise ValueError("GO2_USB_IRQ_CPUS expects 6, 7 or 6-7")
+    sbus = os.environ.get("GO2_SBUS") == "true"
     # UART IRQs register only after the node opens each serial port.
     deadline = time.monotonic() + 25
     while True:
         try:
-            irqs, tid = targets(profile == "new_smallcore")
+            irqs, tid = targets(profile == "new_smallcore", sbus)
             break
         except (FileNotFoundError, ValueError):
             if time.monotonic() >= deadline:
@@ -122,20 +130,23 @@ def apply(profile):
     for irq, name in irqs.items():
         path = PROC / "irq" / irq / "smp_affinity_list"
         previous[irq] = (name, path.read_text().strip())
-    state = {"irqs": previous, "cpu": cpu}
+    state = {"irqs": previous, "cpu": cpu, "usb_cpus": usb_cpus}
     if tid:
         state["vq"] = (tid, sorted(os.sched_getaffinity(tid)), os.sched_getscheduler(tid),
                        os.sched_getparam(tid).sched_priority)
-        if RX_CPU.exists():
+        if sbus and RX_CPU.exists():
             state["rx"] = RX_CPU.read_text().strip()
     # ExecStopPost also runs after a failed ExecStartPost.
     STATE.write_text(json.dumps(state))
-    for irq, (_, old) in previous.items():
+    for irq, (name, old) in previous.items():
         directory = PROC / "irq" / irq
-        if old != cpu:
-            (directory / "smp_affinity_list").write_text(cpu + "\n")
-        if (directory / "effective_affinity_list").read_text().strip() != cpu:
-            raise ValueError(f"IRQ {irq} could not bind to CPU{cpu}")
+        target = usb_cpus if name.startswith("xhci-hcd:") else cpu
+        if old != target:
+            (directory / "smp_affinity_list").write_text(target + "\n")
+        # A single MSI interrupt may select just one CPU from the requested set.
+        effective = (directory / "effective_affinity_list").read_text().strip()
+        if effective != target and not (target == "6-7" and effective in ("6", "7")):
+            raise ValueError(f"IRQ {irq} could not bind to CPU{target}")
     if tid:
         if "rx" in state:
             RX_CPU.write_text(cpu + "\n")
@@ -146,7 +157,7 @@ def apply(profile):
         if (os.sched_getaffinity(tid) != {int(cpu)} or os.sched_getscheduler(tid) != os.SCHED_RR
                 or os.sched_getparam(tid).sched_priority != 8):
             raise ValueError("vq0 affinity or RR priority did not take effect")
-    print(f"Go2 {profile} CPU{cpu} IRQs={irqs} vq0={tid}")
+    print(f"Go2 {profile} CPU{cpu} USB={usb_cpus} IRQs={irqs} vq0={tid}")
 
 
 if __name__ == "__main__":
